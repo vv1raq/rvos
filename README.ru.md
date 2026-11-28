@@ -239,8 +239,9 @@ ELF ядра — `target/aarch64-unknown-none-softfloat/release/mk` (крейт 
 | SCSI `READ CAPACITY(10)` | ⏳ | Ёмкость и размер блока читаются при probe; не тестировалось на железе |
 | API блочного устройства | ✅ | `ufs_read_sectors`, `ufs_get_capacity`, `ufs_block_size` |
 | GPT (поиск ESP) | ⏳ | Запускается после успешного probe; см. GPT |
-| initramfs из UFS | ⏳ | Планируется: загружать cpio из UFS вместо RAM |
+| initramfs из UFS (ESP) | ✅ | UFS ESP fallback + DTB fallback; debug вывод |
 | SCSI `WRITE(10)` | ⏳ | Реализован (`ufs_write_sectors`); не тестировался на железе |
+| QEMU virt драйверы | ✅ | PL011, GIC-v3, Timer, VirtIO MMIO (32 устр.) |
 
 ### Замечания по дизайну и ограничения
 
@@ -381,9 +382,11 @@ kprintln!("UFS: starting probe...");
 - ✅ Заменить непроверенную последовательность PHY на реальные таблицы QMP v4 из Linux (сделано: `src/drivers/ufs_phy_qmp_v4.rs`).
 - GPT: искать произвольные разделы, а не только ESP.
 - ✅ Initramfs с UFS (ESP раздел) — основной путь, fallback на DTB (`src/initramfs.rs`).
+- ✅ Initramfs debug вывод (первые 32 байта) (`src/initramfs.rs`).
 - Загрузка файлов из cpio по требованию (не грузить весь initramfs в RAM).
 - ✅ Реализовать SCSI `WRITE(10)` (`ufs_write_sectors` в `src/drivers/ufs.rs`).
 - ✅ Приём данных на GENI консоли (`geni_uart::getc()`).
+- ✅ QEMU virt драйверы: PL011, GIC-v3, Timer, VirtIO MMIO (32 устр.).
 - Использовать все 8 ядер SM6375 (`MAX_CPUS` равен 4).
 - Поддержка сжатого (deflate) gzip для initramfs (частично: только stored blocks).
 - READ CAPACITY.

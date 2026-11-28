@@ -240,8 +240,9 @@ All UFSHCI structures (UTRD, UPIU, PRDT) were written against UFSHCI 3.0 and Lin
 | SCSI `READ CAPACITY(10)`      | ⏳     | Capacity and block size read at probe; untested on hardware                     |
 | Block device API              | ✅     | `ufs_read_sectors`, `ufs_get_capacity`, `ufs_block_size`                        |
 | GPT (ESP lookup)              | ⏳     | Runs after a successful probe; see [GPT](#gpt)                                  |
-| initramfs from UFS            | ⏳     | Planned: load cpio from UFS instead of RAM                                      |
+| initramfs from UFS (ESP)      | ✅     | UFS ESP fallback + DTB fallback; debug output                                   |
 | SCSI `WRITE(10)`              | ⏳     | Implemented (`ufs_write_sectors`); untested on hardware                         |
+| QEMU virt drivers             | ✅     | PL011, GIC-v3, Timer, VirtIO MMIO (32 devices)                                  |
 
 ### Design notes and limits
 
@@ -382,9 +383,11 @@ If the kernel faults, `exception_handler` prints the exception vector, `ESR`, `E
 - [x] Replace the unverified PHY sequence with the real QMP v4 tables from Linux (`src/drivers/ufs_phy_qmp_v4.rs`)
 - [ ] GPT: look up arbitrary partitions, not only the ESP
 - [x] Initramfs from UFS (ESP partition) — primary path, DTB fallback (`src/initramfs.rs`)
+- [x] Initramfs debug output (first 32 bytes) (`src/initramfs.rs`)
 - [ ] On-demand file loading from cpio (avoid loading the whole initramfs into RAM)
 - [x] SCSI `WRITE(10)` for persistence (logs, configuration) (`ufs_write_sectors`)
 - [x] UART receive on the GENI console (`geni_uart::getc()`)
+- [x] QEMU virt drivers: PL011, GIC-v3, Timer, VirtIO MMIO (32 devices)
 - [ ] Use all 8 SM6375 cores (`MAX_CPUS` is 4)
 - [ ] Compressed (deflate) gzip support for the initramfs (partial: stored blocks only)
 - [x] READ CAPACITY

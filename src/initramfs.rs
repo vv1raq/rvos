@@ -184,6 +184,10 @@ pub fn init(fdt: &crate::fdt::BootInfo) {
     };
     unsafe { core::ptr::copy_nonoverlapping(start as *const u8, dst as *mut u8, size) };
 
+    // DEBUG: показываем первые 32 байта
+    let first_bytes = unsafe { core::slice::from_raw_parts(dst as *const u8, core::cmp::min(size, 32)) };
+    crate::kprintln!("initramfs: first 32 bytes: {:02x?}", first_bytes);
+
     // Распаковываем gzip, если нужно. Всегда используем статический буфер,
     // чтобы данные файлов жили там и ссылки на них были 'static.
     let data = unsafe { slice::from_raw_parts(dst as *const u8, size) };

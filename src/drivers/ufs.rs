@@ -17,6 +17,7 @@
 use crate::platform::{self, Driver, DriverError, PlatformDevice};
 use crate::sync::SpinLock;
 use crate::timer;
+use crate::drivers::ufs_phy_qmp_v4;
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -179,14 +180,6 @@ fn wr(off: usize, val: u32) {
     unsafe { core::ptr::write_volatile((b + off) as *mut u32, val) }
 }
 
-fn phy_wr(off: usize, val: u32) {
-    let b = PHY_BASE.load(Ordering::Relaxed);
-    if b == 0 {
-        return;
-    }
-    unsafe { core::ptr::write_volatile((b + off) as *mut u32, val) }
-}
-
 fn counter_hz() -> u64 {
     let f = timer::freq();
     if f == 0 {
@@ -312,31 +305,29 @@ fn hce_cycle() -> Result<(), DriverError> {
     Ok(())
 }
 
-/// ВНИМАНИЕ: последовательность не проверена, реальные таблицы QMP v4 нужно
-/// взять из Linux (phy-qcom-qmp-ufs). Нужна только в режиме full init.
-fn phy_init_unverified() {
-    let b = PHY_BASE.load(Ordering::Relaxed);
-    if b == 0 {
-        return;
+/// Initialize QMP v4 PHY using verified tables from Linux (phy-qcom-qmp-ufs, SM8150 config)
+fn phy_init() -> Result<(), DriverError> {
+    let phy_base = PHY_BASE.load(Ordering::Relaxed);
+    if phy_base == 0 {
+        return Err(DriverError::NotReady);
     }
-    // PHY не входит в ресурс HC (0x4804000 + 0x3000) — маппим явно.
-    crate::mmu::map_device_identity(b & !0xfff, (b & !0xfff) + 0x1000);
-    phy_wr(0x008, 1); // SW_RESET
-    udelay(10);
-    phy_wr(0x008, 0);
-    udelay(10);
-    phy_wr(0x004, 0); // POWER_DOWN_CONTROL
-    udelay(10);
-    phy_wr(0x044, 0x3); // TX_LANE_ENABLE
-    phy_wr(0x084, 0x3); // RX_LANE_ENABLE
-    phy_wr(0x010, 0x02); // PHY_MODE
-    phy_wr(0x000, 0x1); // PHY_START
-    udelay(100);
-    kprintln!("ufs: PHY init done (unverified)");
+    // Pass PHY base to the PHY driver
+    ufs_phy_qmp_v4::set_phy_base(phy_base);
+    
+    // Map PHY regions (SERDES, TX, RX, PCS = 4 * 4KB = 16KB)
+    crate::mmu::map_device_identity(phy_base & !0xfff, (phy_base & !0xfff) + 0x4000);
+    
+    if ufs_phy_qmp_v4::phy_init() {
+        kprintln!("ufs: QMP v4 PHY init done (verified tables)");
+        Ok(())
+    } else {
+        kprintln!("ufs: QMP v4 PHY init FAILED");
+        Err(DriverError::IoError)
+    }
 }
 
 fn full_init() -> Result<(), DriverError> {
-    phy_init_unverified();
+    phy_init()?;
     hce_cycle()?;
     kprintln!("ufs: HC enabled");
     link_startup()

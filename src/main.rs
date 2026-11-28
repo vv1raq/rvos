@@ -235,21 +235,20 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     // Дамп статуса тактов для отладки
     crate::drivers::clock_verify::dump_clock_status();
 
-    // ---- GICv3 ----
+    // ---- GICv3 (via platform driver) ----
     let Some(g) = info.gic else {
         kprintln!("GIC  GICv3 node not found in DTB");
         halt()
     };
-    if let Err(e) = unsafe { gic::init(g.dist, g.redist, g.redist_size) } {
-        kprintln!("GIC  init failed: {}", e);
-        halt()
-    }
+    // GIC уже инициализирован через platform driver (gic_v3_drv)
+    // Здесь только включаем нужные IRQ
+    crate::drivers::gic_v3_drv::gicv3_enable_irq(1); // SGI для теста
+    crate::drivers::gic_v3_drv::gicv3_enable_irq(30); // Timer
     kprintln!("GIC  v3 up: GICD={:#x} GICR={:#x}", g.dist, g.redist);
 
     // Самотест SGI: INTID 1 -> этот же CPU
-    gic::enable_irq(1, 0x80);
     unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) }; // размаскировать IRQ
-    gic::send_sgi_self(1);
+    crate::drivers::gic_v3_drv::gicv3_send_sgi(1, 0x80);
     let mut spins = 0u32;
     while irq::SGI_COUNT.load(core::sync::atomic::Ordering::Relaxed) == 0 && spins < 10_000_000 {
         spins += 1;
@@ -257,19 +256,18 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     let sgi_ok = irq::SGI_COUNT.load(core::sync::atomic::Ordering::Relaxed) == 1;
     kprintln!("GIC  SGI selftest: {}", if sgi_ok { "OK" } else { "FAIL" });
 
-    // ---- Generic Timer: тик 100 Гц ----
+    // ---- Generic Timer (via platform driver) ----
     let tid = info.timer_intid.unwrap_or(30);
-    let f = timer::freq();
+    let f = crate::drivers::timer_drv::freq();
     kprintln!("TIMER cntfrq={} Hz, INTID={}", f, tid);
     if f == 0 {
         kprintln!("TIMER CNTFRQ_EL0 == 0 (firmware did not set it)");
         halt()
     }
-    gic::enable_irq(tid, 0x80);
     // Планировщик и период таймера должны быть готовы до CPU_ON: вторичные
     // ядра сразу заводят свои idle-потоки и локальные таймеры.
     sched::init();
-    timer::start_periodic(tid, 100);
+    crate::drivers::timer_drv::start_periodic(tid, 100);
 
     // ---- SMP: PSCI CPU_ON, per-CPU, IPI, спинлок ----
     smp::init(&info);

@@ -29,6 +29,7 @@ vv1raos does not depend on Android or Linux. It is a `#![no_std]`, `#![no_main]`
 - GICv3 with an SGI self-test, Generic Timer at 100 Hz
 - SMP: up to 4 cores started via PSCI `CPU_ON`, per-CPU state, IPIs, a priority scheduler with preemption
 - cpio `initramfs`; the kernel hands off to `init` (PID 1) in EL0, which starts services, tests and the shell
+- FAT32 over a polled virtio-blk driver (v1/v2): mount plus `ls`, read, write/create/truncate, `mkdir`, `rm`, `stat`, `rename` on the block volume
 - Platform device model driven by the DTB, with drivers registered through `.init_array` (see [Platform driver model](#platform-driver-model))
 - SM6375 drivers: GCC clocks, SPMI, PMIC, GENI UART, TLMM pinmux, Apps SMMU (SID bypass), UFS, GPT, clock-tree verification, and a PMIC vibration-motor indicator for headless boot diagnostics
 - Exception handler that dumps registers, a frame-pointer backtrace, stack words and the faulting process's page-table walk
@@ -82,8 +83,8 @@ Target: Poco X4 Pro (SM6375 / Blair).
 | `src/main.rs`         | `kernel_main`, exception handler and panic handler                                              |
 | `src/boot.S`          | Entry point, arm64 image header, EL2 → EL1, vector table, secondary-CPU entry                   |
 | `linker.ld`           | Linker script; `.init_array` is collected explicitly and run from `kernel_main`                 |
-| `src/*.rs` | Kernel modules: `fdt`, `mmu`, `pmm`, `mem`, `aspace`, `gic`, `irq`, `timer`, `smp`, `sched`, `proc`, `elf`, `syscall`, `ipc`, `port`, `shm`, `obj`, `initramfs`, `platform`, `uart`, `console`, `wdt`, `sync`, `config` |
-| `src/fs.rs`, `src/virtio_blk.rs` | FAT32 over a polled virtio-blk driver. Present in the tree but not declared in `main.rs`, so **not built** |
+| `src/*.rs` | Kernel modules: `fdt`, `mmu`, `pmm`, `mem`, `aspace`, `gic`, `irq`, `timer`, `smp`, `sched`, `proc`, `elf`, `syscall`, `ipc`, `port`, `shm`, `obj`, `initramfs`, `platform`, `uart`, `console`, `wdt`, `sync`, `config`, `fs`, `virtio_blk` |
+| `src/fs.rs`, `src/virtio_blk.rs` | FAT32 over a polled virtio-blk driver (v1/v2). Declared in `main.rs` and mounted at boot (`virtio_blk::init` → `fs::init`) |
 | `src/drivers/`        | SM6375 drivers: `gcc_sm6375`, `spmi`, `pmic_sm6375`, `geni_uart`, `msm_uart`, `pinmux`, `smmu`, `ufs`, `gpt`, `clock_verify`, `vibro` |
 | `user/`               | Independent userspace crate `vv1raos-user` (selftest, shell)                                    |
 | `make_initramfs.rs`   | Host tool that builds the cpio initramfs                                                        |

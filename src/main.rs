@@ -8,6 +8,7 @@ mod config;
 mod drivers;
 mod elf;
 mod fdt;
+mod fs;
 mod gic;
 mod initramfs;
 mod ipc;
@@ -26,6 +27,7 @@ mod port;
 mod syscall;
 mod timer;
 mod uart;
+mod virtio_blk;
 mod wdt;
 
 use core::arch::{asm, global_asm};
@@ -230,6 +232,12 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     platform::platform_init(info.dtb);
     // Пробирование драйверов: GCC -> SPMI -> PMIC -> UART -> UFS
     platform::platform_drivers_init();
+
+    // ---- virtio-blk + FAT32 ----
+    // Монтируем FAT32 поверх первого найденного virtio-blk (polling, v1/v2).
+    // virtio_blk::init сканирует FDT-узлы virtio-mmio и инициализирует устройство.
+    virtio_blk::init(&info);
+    fs::init();
 
     // Теперь UFS готов — загружаем initramfs (сначала UFS ESP, потом DTB fallback)
     initramfs::init(&info);

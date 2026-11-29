@@ -28,6 +28,7 @@ vv1raos не зависит от Android или Linux. Это ядро `#![no_st
 - GICv3 с самотестом SGI, Generic Timer на 100 Гц
 - SMP: до 4 ядер, запускаемых через PSCI `CPU_ON`, per-CPU состояние, IPI, приоритетный планировщик с вытеснением
 - cpio `initramfs`; ядро передаёт управление `init` (PID 1) в EL0, который запускает сервисы, тесты и оболочку
+- FAT32 поверх polled-драйвера virtio-blk (v1/v2): монтирование, `ls`, чтение, запись/создание/truncate, `mkdir`, `rm`, `stat`, `rename` на блок-томе
 - Модель платформенных устройств на основе DTB, драйверы регистрируются через `.init_array` (см. раздел «Модель платформенных драйверов»)
 - Драйверы SM6375: GCC clocks, SPMI, PMIC, GENI UART, TLMM pinmux, Apps SMMU (обход SID), UFS, GPT, верификация дерева тактовых сигналов и вибромотор как индикатор для диагностики загрузки без консоли
 - Обработчик исключений, выводящий регистры, backtrace по указателю кадра, слова стека и обход таблиц страниц упавшего процесса
@@ -81,8 +82,8 @@ ELF ядра — `target/aarch64-unknown-none-softfloat/release/mk` (крейт 
 | `src/main.rs` | `kernel_main`, обработчик исключений и panic-обработчик |
 | `src/boot.S` | Точка входа, заголовок образа arm64, EL2 → EL1, таблица векторов, вход вторичных CPU |
 | `linker.ld` | Линкер-скрипт; `.init_array` собирается явно и запускается из `kernel_main` |
-| `src/*.rs` | Модули ядра: `fdt`, `mmu`, `pmm`, `mem`, `aspace`, `gic`, `irq`, `timer`, `smp`, `sched`, `proc`, `elf`, `syscall`, `ipc`, `port`, `shm`, `obj`, `initramfs`, `platform`, `uart`, `console`, `wdt`, `sync`, `config` |
-| `src/fs.rs`, `src/virtio_blk.rs` | FAT32 поверх polled-драйвера virtio-blk. Присутствуют в дереве, но не объявлены в `main.rs`, поэтому **не собираются** |
+| `src/*.rs` | Модули ядра: `fdt`, `mmu`, `pmm`, `mem`, `aspace`, `gic`, `irq`, `timer`, `smp`, `sched`, `proc`, `elf`, `syscall`, `ipc`, `port`, `shm`, `obj`, `initramfs`, `platform`, `uart`, `console`, `wdt`, `sync`, `config`, `fs`, `virtio_blk` |
+| `src/fs.rs`, `src/virtio_blk.rs` | FAT32 поверх polled-драйвера virtio-blk (v1/v2). Объявлены в `main.rs` и монтируются при загрузке (`virtio_blk::init` → `fs::init`) |
 | `src/drivers/` | Драйверы SM6375: `gcc_sm6375`, `spmi`, `pmic_sm6375`, `geni_uart`, `msm_uart`, `pinmux`, `smmu`, `ufs`, `gpt`, `clock_verify`, `vibro` |
 | `user/` | Независимый крейт userspace `vv1raos-user` (selftest, shell) |
 | `make_initramfs.rs` | Хостовый инструмент для сборки cpio initramfs |

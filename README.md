@@ -397,7 +397,7 @@ If the kernel faults, `exception_handler` prints the exception vector, `ESR`, `E
 
 - [JEDEC UFS v3.1 (JESD220D)](https://www.jedec.org/standards-documents/docs/jesd220d)
 - UFSHCI v3.0: Universal Flash Storage Host Controller Interface
-- Linux Qualcomm UFS driver: `drivers/scsi/ufs/ufs-qcom.c`
+- [Linux Qualcomm UFS driver: (`drivers/scsi/ufs/ufs-qcom.c`)](https://android.googlesource.com/kernel/msm/+/android-7.1.0_r0.2/drivers/scsi/ufs/ufs-qcom.c)
 - Linux Qualcomm GENI serial driver: `drivers/tty/serial/qcom_geni_serial.c`
 - QMP PHY v4: Qualcomm Multi-Purpose PHY for UFS HS-G3
 

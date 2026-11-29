@@ -39,6 +39,8 @@ pub enum ProbeStatus {
     Probing,
     Ok,
     Failed,
+    /// probe вернул `DriverError::Defer`: зависимость не готова, повторить позже.
+    Deferred,
 }
 
 /// Функция пробирования драйвера
@@ -58,6 +60,8 @@ pub enum DriverError {
     NotReady,       // драйвер не инициализирован
     InvalidArg,     // неверный аргумент
     IoError,        // ошибка ввода-вывода
+    /// Зависимость (другой драйвер) ещё не пробнута — повторить probe позже.
+    Defer,
 }
 
 impl fmt::Display for DriverError {
@@ -216,9 +220,63 @@ pub fn device_register(dev: PlatformDevice) -> Result<(), DriverError> {
     Err(DriverError::NoMemory)
 }
 
-/// Запуск пробирования всех зарегистрированных устройств
+/// Состояние зависимости драйвера (устройства по compatible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepState {
+    /// Устройство пробнуто успешно.
+    Ready,
+    /// Устройство есть в DT, но ещё не пробнуто — стоит вернуть `DriverError::Defer`.
+    Pending,
+    /// Устройства нет (или его probe провалился) — ждать нечего, работаем без него.
+    Absent,
+}
+
+/// Проверка зависимости по compatible (для deferred probe).
+pub fn dependency_state(compat: &str) -> DepState {
+    let devices = DEVICES.lock();
+    let mut state = DepState::Absent;
+    for dev in devices.iter().flatten() {
+        if dev.compatible[..dev.compatible_n].contains(&compat) {
+            match dev.status {
+                ProbeStatus::Ok => return DepState::Ready,
+                ProbeStatus::Failed => {}
+                _ => state = DepState::Pending,
+            }
+        }
+    }
+    state
+}
+
+/// Запуск пробирования всех зарегистрированных устройств.
+/// Порядок следует DTB, а не регистрации драйверов, поэтому probe, вернувший
+/// `Defer`, повторяется, пока проходы дают прогресс; остаток помечается Failed.
 pub fn platform_probe_all() -> usize {
     let mut probed = 0;
+    loop {
+        let (ok, failed, deferred) = probe_pass();
+        probed += ok;
+        if deferred == 0 {
+            break;
+        }
+        if ok + failed == 0 {
+            let mut devices = DEVICES.lock();
+            for dev in devices.iter_mut().flatten() {
+                if dev.status == ProbeStatus::Deferred {
+                    dev.status = ProbeStatus::Failed;
+                    kprintln!("platform: {} still deferred, giving up", dev.name);
+                }
+            }
+            break;
+        }
+    }
+    probed
+}
+
+/// Один проход по устройствам. Возвращает (успешно, провалено, отложено).
+fn probe_pass() -> (usize, usize, usize) {
+    let mut probed = 0;
+    let mut failed = 0;
+    let mut deferred = 0;
 
     // Сначала собираем список устройств для пробирования (индексы)
     let mut to_probe = [0usize; MAX_DEVICES];
@@ -229,7 +287,7 @@ pub fn platform_probe_all() -> usize {
         let drivers = DRIVERS.lock();
         for (i, dev_slot) in devices.iter().enumerate() {
             if let Some(dev) = dev_slot {
-                if dev.status == ProbeStatus::NotProbed {
+                if matches!(dev.status, ProbeStatus::NotProbed | ProbeStatus::Deferred) {
                     for drv_opt in drivers.iter() {
                         if let Some(drv) = drv_opt {
                             if drv.compatible[..drv.compatible_n].iter().any(|c| dev.compatible[..dev.compatible_n].contains(c)) {
@@ -237,7 +295,9 @@ pub fn platform_probe_all() -> usize {
                                     to_probe[to_probe_n] = i;
                                     to_probe_n += 1;
                                 }
-                                kprintln!("platform: will probe device {} ({}) with driver {}", i, dev.name, drv.name);
+                                if dev.status == ProbeStatus::NotProbed {
+                                    kprintln!("platform: will probe device {} ({}) with driver {}", i, dev.name, drv.name);
+                                }
                                 break;
                             }
                         }
@@ -261,7 +321,7 @@ pub fn platform_probe_all() -> usize {
             let dev_slot = devices.get_mut(idx);
             let Some(dev_slot) = dev_slot else { continue };
             let Some(dev) = dev_slot else { continue };
-            if dev.status != ProbeStatus::NotProbed { continue; }
+            if !matches!(dev.status, ProbeStatus::NotProbed | ProbeStatus::Deferred) { continue; }
 
             // Ищем драйвер
             let drivers = DRIVERS.lock();
@@ -314,14 +374,21 @@ pub fn platform_probe_all() -> usize {
                 let mut devices = DEVICES.lock();
                 if let Some(dev_slot) = devices.get_mut(idx) {
                     if let Some(dev) = dev_slot {
-                        dev.status = ProbeStatus::Failed;
-                        kprintln!("platform: probe failed for {}: {}", dev.name, e);
+                        if e == DriverError::Defer {
+                            dev.status = ProbeStatus::Deferred;
+                            deferred += 1;
+                            kprintln!("platform: probe of {} deferred", dev.name);
+                        } else {
+                            dev.status = ProbeStatus::Failed;
+                            failed += 1;
+                            kprintln!("platform: probe failed for {}: {}", dev.name, e);
+                        }
                     }
                 }
             }
         }
     }
-    probed
+    (probed, failed, deferred)
 }
 
 /// Получить устройство по имени (для поиска clock/PMIC/UART)

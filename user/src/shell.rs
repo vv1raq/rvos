@@ -256,10 +256,15 @@ pub fn run() -> ! {
             "cd" => {
                 let target = if arg.is_empty() { "/" } else { arg };
                 let mut pbuf=[0u8;MAX_PATH]; let plen=sh.resolve(target,&mut pbuf); let p=path_str(&pbuf,plen);
-                match sys::fs_stat(p) {
-                    Some(e) if e.is_dir!=0 => sh.set_cwd(p),
-                    Some(_) => shout!("cd: not a directory: {}", p),
-                    None => shout!("cd: no such path: {}", p),
+                // Корень всегда существует как директория: проверяем через ФС только остальные пути.
+                if p == "/" {
+                    sh.set_cwd(p);
+                } else {
+                    match sys::fs_stat(p) {
+                        Some(e) if e.is_dir!=0 => sh.set_cwd(p),
+                        Some(_) => shout!("cd: not a directory: {}", p),
+                        None => shout!("cd: no such path: {}", p),
+                    }
                 }
             }
             "fastfetch" | "neofetch" => cmd_fastfetch(&sh),

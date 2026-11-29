@@ -7,7 +7,7 @@ use crate::{
     aspace::{AddressSpace, HEAP_BASE, HEAP_END, USER_BASE, USER_END},
     ipc::{self, Msg, ERR_AGAIN, ERR_CANCELED, ERR_INVAL, ERR_NOMEM, ERR_TIMEOUT},
     mmu::Mem,
-    obj, pmm, port, proc, sched, shm, timer,
+    obj, fs, pmm, port, proc, sched, shm, timer,
 };
 use core::arch::asm;
 use proc::{MAP_ANON, MAP_SHM, RIGHT_GRANT, RIGHT_MAP, RIGHT_RECV, RIGHT_SEND};
@@ -58,6 +58,13 @@ pub const SYS_WAIT: u64 = 38; // (pid, timeout) -> x1 = exit code (0 = успе�
 pub const SYS_MEM_STATS: u64 = 39; // () -> x0 = allocated pages, x1 = free pages
 pub const SYS_KSTATS: u64 = 40; // () -> x0 = ipc calls, x1 = replies, x2 = context switches
 pub const SYS_WRITE_RAW: u64 = 41; // (ptr, len) -> len | err; вывод без префикса "[pid N]" (шелл)
+pub const SYS_FS_LIST: u64 = 29; // (path_ptr, path_len, out_ptr, out_len) -> count | err
+pub const SYS_FS_READ: u64 = 30; // (path_ptr, path_len, out_ptr, out_len) -> n | err
+pub const SYS_FS_WRITE: u64 = 31; // (path_ptr, path_len, data_ptr, data_len) -> 0 | err
+pub const SYS_FS_MKDIR: u64 = 32; // (path_ptr, path_len) -> 0 | err
+pub const SYS_FS_UNLINK: u64 = 33; // (path_ptr, path_len) -> 0 | err
+pub const SYS_FS_STAT: u64 = 34; // (path_ptr, path_len, out_ptr) -> 0 | err
+pub const SYS_FS_RENAME: u64 = 36; // (old_ptr, old_len, new_ptr, new_len) -> 0 | err
 
 /// Окно для отображения разделяемой памяти в пользовательском адресном пространстве.
 pub const SHM_BASE: usize = USER_BASE + 0x10_0000;
@@ -517,8 +524,6 @@ fn sys_read(tf: &mut TrapFrame, pid: usize) -> u64 {
     n as u64
 }
 
-// FS syscalls removed (initramfs is read-only, no FS in kernel)
-
 /// Создать процесс из ELF в initramfs. Имя — строка в памяти вызывающего процесса.
 fn sys_spawn(tf: &mut TrapFrame, pid: usize) -> u64 {
     let ptr = tf.x[0] as usize;
@@ -584,6 +589,105 @@ fn sys_kstats(tf: &mut TrapFrame) -> u64 {
     calls as u64
 }
 
+// ---- Файловая система: FAT32 поверх virtio-blk ----
+
+fn sys_fs_list(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let path = match read_user_path(pid, tf.x[0] as usize, tf.x[1] as usize) { Ok(p) => p, Err(e) => return e };
+    let Ok(s) = core::str::from_utf8(&path) else { return ERR };
+    let out_ptr = tf.x[2] as usize;
+    if !user_ptr_ok(out_ptr) { return ERR; }
+    let Some((root, asid)) = proc::root_of(pid) else { return ERR };
+    let asp = AddressSpace { root, asid };
+    let mut entries = [fs::FsEntry::empty(); 64];
+    let cnt = match fs::list_dir(s, &mut entries) { Ok(c) => c, Err(_) => return ERR };
+    let mut buf = [0u8; 64 * 20];
+    let max = core::cmp::min(cnt, 64);
+    for i in 0..max {
+        let e = entries[i];
+        let mut ent = [0u8; 20];
+        ent[..12].copy_from_slice(&e.name);
+        ent[12..16].copy_from_slice(&e.size.to_le_bytes());
+        ent[16..20].copy_from_slice(&(e.is_dir as u32).to_le_bytes());
+        buf[i * 20..(i + 1) * 20].copy_from_slice(&ent);
+    }
+    if !asp.copy_to_user(out_ptr, &buf[..max * 20]) { return ERR; }
+    max as u64
+}
+
+fn sys_fs_read(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let path = match read_user_path(pid, tf.x[0] as usize, tf.x[1] as usize) { Ok(p) => p, Err(e) => return e };
+    let Ok(s) = core::str::from_utf8(&path) else { return ERR };
+    let out_ptr = tf.x[2] as usize;
+    let out_len = tf.x[3] as usize;
+    if !user_ptr_ok(out_ptr) { return ERR; }
+    let Some((root, asid)) = proc::root_of(pid) else { return ERR };
+    let asp = AddressSpace { root, asid };
+    let mut buf = [0u8; 4096];
+    let cap = core::cmp::min(out_len, buf.len());
+    let n = match fs::read_file(s, &mut buf[..cap]) { Ok(n) => n, Err(_) => return ERR };
+    if n > 0 && !asp.copy_to_user(out_ptr, &buf[..n]) { return ERR; }
+    n as u64
+}
+
+fn sys_fs_write(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let path = match read_user_path(pid, tf.x[0] as usize, tf.x[1] as usize) { Ok(p) => p, Err(e) => return e };
+    let Ok(s) = core::str::from_utf8(&path) else { return ERR };
+    let data_ptr = tf.x[2] as usize;
+    let data_len = tf.x[3] as usize;
+    if !user_ptr_ok(data_ptr) { return ERR; }
+    let Some((root, asid)) = proc::root_of(pid) else { return ERR };
+    let asp = AddressSpace { root, asid };
+    let mut data = [0u8; 4096];
+    let dlen = core::cmp::min(data_len, data.len());
+    if !asp.copy_from_user(data_ptr, &mut data[..dlen]) { return ERR; }
+    if fs::write_file(s, &data[..dlen]).is_err() { return ERR; }
+    0
+}
+
+fn sys_fs_mkdir(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let path = match read_user_path(pid, tf.x[0] as usize, tf.x[1] as usize) { Ok(p) => p, Err(e) => return e };
+    let Ok(s) = core::str::from_utf8(&path) else { return ERR };
+    if fs::mkdir(s).is_err() { return ERR; }
+    0
+}
+
+fn sys_fs_unlink(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let path = match read_user_path(pid, tf.x[0] as usize, tf.x[1] as usize) { Ok(p) => p, Err(e) => return e };
+    let Ok(s) = core::str::from_utf8(&path) else { return ERR };
+    if fs::unlink(s).is_err() { return ERR; }
+    0
+}
+
+fn sys_fs_stat(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let path = match read_user_path(pid, tf.x[0] as usize, tf.x[1] as usize) { Ok(p) => p, Err(e) => return e };
+    let Ok(s) = core::str::from_utf8(&path) else { return ERR };
+    let Some((root, asid)) = proc::root_of(pid) else { return ERR };
+    let asp = AddressSpace { root, asid };
+    let e = match fs::stat(s) { Ok(e) => e, Err(_) => return ERR };
+    let mut ent = [0u8; 20];
+    ent[..12].copy_from_slice(&e.name);
+    ent[12..16].copy_from_slice(&e.size.to_le_bytes());
+    ent[16..20].copy_from_slice(&(e.is_dir as u32).to_le_bytes());
+    if !asp.copy_to_user(tf.x[2] as usize, &ent) { return ERR; }
+    0
+}
+
+fn sys_fs_rename(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let old_b = match read_user_path(pid, tf.x[0] as usize, tf.x[1] as usize) { Ok(p) => p, Err(e) => return e };
+    let new_b = match read_user_path(pid, tf.x[2] as usize, tf.x[3] as usize) { Ok(p) => p, Err(e) => return e };
+    let Ok(old) = core::str::from_utf8(&old_b) else { return ERR };
+    let Ok(new) = core::str::from_utf8(&new_b) else { return ERR };
+    if fs::rename(old, new).is_err() { return ERR; }
+    0
+}
+
 fn dispatch(tf: &mut TrapFrame) -> u64 {
     let pid = sched::current_pid();
     match tf.x[8] {
@@ -634,6 +738,13 @@ fn dispatch(tf: &mut TrapFrame) -> u64 {
         SYS_WAIT => sys_wait(tf, pid),
         SYS_MEM_STATS => sys_mem_stats(tf),
         SYS_KSTATS => sys_kstats(tf),
+        SYS_FS_LIST => sys_fs_list(tf),
+        SYS_FS_READ => sys_fs_read(tf),
+        SYS_FS_WRITE => sys_fs_write(tf),
+        SYS_FS_MKDIR => sys_fs_mkdir(tf),
+        SYS_FS_UNLINK => sys_fs_unlink(tf),
+        SYS_FS_STAT => sys_fs_stat(tf),
+        SYS_FS_RENAME => sys_fs_rename(tf),
         _ => ERR,
     }
 }

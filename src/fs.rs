@@ -21,7 +21,7 @@ pub struct FsEntry {
 }
 
 impl FsEntry {
-    const fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self { name: [0; MAX_NAME], size: 0, is_dir: false, cluster: 0 }
     }
     pub fn name_str(&self) -> &str {

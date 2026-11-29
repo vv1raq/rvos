@@ -351,7 +351,8 @@ fn resolve_path(fs: &Fat32, path: &str) -> Result<Option<([u8;32], u32)>, ()> {
 
 pub fn list_dir(path: &str, out: &mut [FsEntry; MAX_ENTRIES]) -> Result<usize, ()> {
     let fs = FS.lock();
-    if !fs.mounted { return Err(()); }
+    if !fs.mounted { crate::kprintln!("DBG list_dir: not mounted"); return Err(()); }
+    crate::kprintln!("DBG list_dir: path='{}' root_cluster={}", path, fs.root_cluster);
     let dir_cluster = if path.is_empty() || path == "/" {
         fs.root_cluster
     } else {
@@ -369,7 +370,8 @@ pub fn list_dir(path: &str, out: &mut [FsEntry; MAX_ENTRIES]) -> Result<usize, (
         let start = cluster_to_sector(&fs, cl);
         for s in 0..fs.sectors_per_cluster {
             let mut sec = [0u8; SECTOR_SIZE];
-            read_sector(start + s, &mut sec)?;
+            if let Err(_) = read_sector(start + s, &mut sec) { crate::kprintln!("DBG list_dir: read err cl={} sec={}", cl, start + s); return Err(()); }
+            crate::kprintln!("DBG list_dir: sec ok cl={} sec={} first={}", cl, start + s, sec[0]);
             for i in 0..(SECTOR_SIZE/32) {
                 let off = i*32;
                 let first = sec[off];
@@ -378,7 +380,8 @@ pub fn list_dir(path: &str, out: &mut [FsEntry; MAX_ENTRIES]) -> Result<usize, (
                 let attr = sec[off+11];
                 if attr == 0x0F { continue; }
                 if sec[off] == b'.' { continue; }
-                if count >= MAX_ENTRIES { return Ok(count); }
+                if count >= MAX_ENTRIES { crate::kprintln!("DBG list_dir: max entries"); return Ok(count); }
+                crate::kprintln!("DBG list_dir: ent i={} first={} attr={:#x}", i, first, attr);
                 let mut raw = [b' ';11]; raw.copy_from_slice(&sec[off..off+11]);
                 let mut ent = FsEntry::empty();
                 name83_to_str(&raw, &mut ent.name);

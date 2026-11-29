@@ -593,14 +593,16 @@ fn sys_kstats(tf: &mut TrapFrame) -> u64 {
 
 fn sys_fs_list(tf: &mut TrapFrame) -> u64 {
     let pid = sched::current_pid();
-    let path = match read_user_path(pid, tf.x[0] as usize, tf.x[1] as usize) { Ok(p) => p, Err(e) => return e };
-    let Ok(s) = core::str::from_utf8(&path) else { return ERR };
+    let path = match read_user_path(pid, tf.x[0] as usize, tf.x[1] as usize) { Ok(p) => p, Err(e) => { crate::kprintln!("DBG sys_fs_list: read_user_path ERR"); return e } };
+    let Ok(s) = core::str::from_utf8(&path) else { crate::kprintln!("DBG sys_fs_list: utf8 err"); return ERR };
+    crate::kprintln!("DBG sys_fs_list: path='{}'", s);
     let out_ptr = tf.x[2] as usize;
-    if !user_ptr_ok(out_ptr) { return ERR; }
+    if !user_ptr_ok(out_ptr) { crate::kprintln!("DBG sys_fs_list: out_ptr bad"); return ERR; }
     let Some((root, asid)) = proc::root_of(pid) else { return ERR };
     let asp = AddressSpace { root, asid };
     let mut entries = [fs::FsEntry::empty(); 64];
-    let cnt = match fs::list_dir(s, &mut entries) { Ok(c) => c, Err(_) => return ERR };
+    let cnt = match fs::list_dir(s, &mut entries) { Ok(c) => c, Err(_) => { crate::kprintln!("DBG sys_fs_list: list_dir ERR"); return ERR } };
+    crate::kprintln!("DBG sys_fs_list: list ok cnt={}", cnt);
     let mut buf = [0u8; 64 * 20];
     let max = core::cmp::min(cnt, 64);
     for i in 0..max {
@@ -611,7 +613,8 @@ fn sys_fs_list(tf: &mut TrapFrame) -> u64 {
         ent[16..20].copy_from_slice(&(e.is_dir as u32).to_le_bytes());
         buf[i * 20..(i + 1) * 20].copy_from_slice(&ent);
     }
-    if !asp.copy_to_user(out_ptr, &buf[..max * 20]) { return ERR; }
+    if !asp.copy_to_user(out_ptr, &buf[..max * 20]) { crate::kprintln!("DBG sys_fs_list: copy_to_user FAIL"); return ERR; }
+    crate::kprintln!("DBG sys_fs_list: ok max={}", max);
     max as u64
 }
 

@@ -173,6 +173,15 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     rn += 1;
     res[rn] = (info.dtb, info.dtb + info.dtb_size);
     rn += 1;
+    // initrd из /chosen: QEMU кладёт его сразу за объявленным размером образа
+    // (arm64 Image header -> effective image size). Без резервирования PMM
+    // выдаёт эти страницы под таблицы MMU и затирает cpio ещё до разбора.
+    if let (Some(s), Some(e)) = (info.initrd_start, info.initrd_end) {
+        if e > s && rn < res.len() {
+            res[rn] = (s, e);
+            rn += 1;
+        }
+    }
     for &(b, s) in &info.no_map[..info.no_map_n] {
         if rn < res.len() {
             res[rn] = (b as usize, (b + s) as usize);

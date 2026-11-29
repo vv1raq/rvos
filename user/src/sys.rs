@@ -1,7 +1,7 @@
 //! Системные вызовы ядра (svc #0): номер в x8, аргументы x0..x4, результат x0 (0 = успех), данные x1..x5.
 use core::arch::asm;
 use core::fmt::{self, Write};
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const USER_BASE: usize = 0x40_0000_0000;
 /// Окно разделяемой памяти (должно совпадать с syscall.rs ядра).
@@ -57,6 +57,7 @@ const SYS_SPAWN: u64 = 37;
 const SYS_WAIT: u64 = 38;
 const SYS_MEM_STATS: u64 = 39;
 const SYS_KSTATS: u64 = 40;
+const SYS_WRITE_RAW: u64 = 41;
 
 #[inline(always)]
 fn svc(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> [u64; 6] {
@@ -87,6 +88,16 @@ pub fn write_raw(b: &[u8]) {
     while off < b.len() {
         let n = core::cmp::min(b.len() - off, 200);
         svc(SYS_WRITE, b.as_ptr() as u64 + off as u64, n as u64, 0, 0, 0);
+        off += n;
+    }
+}
+
+/// Вывод без префикса `[pid N]` — для промпта, эха ввода и `cat`.
+pub fn write_console(b: &[u8]) {
+    let mut off = 0;
+    while off < b.len() {
+        let n = core::cmp::min(b.len() - off, 200);
+        svc(SYS_WRITE_RAW, b.as_ptr() as u64 + off as u64, n as u64, 0, 0, 0);
         off += n;
     }
 }
@@ -327,6 +338,9 @@ pub fn kstats() -> (u64, u64, u64) {
     (r[0], r[1], r[2])
 }
 
+/// true — предыдущий Enter пришёл как CR, и следующий LF нужно проглотить.
+static SKIP_LF: AtomicBool = AtomicBool::new(false);
+
 pub fn read_line(buf: &mut [u8]) -> usize {
     let mut n = 0usize;
     while n + 1 < buf.len() {
@@ -337,22 +351,29 @@ pub fn read_line(buf: &mut [u8]) -> usize {
             continue;
         }
         let b = c[0];
-        if b == b'\r' { continue; }
-        if b == b'\n' {
-            write_raw(b"\n");
+        // CRLF: LF сразу после CR уже завершил строку — пропускаем его,
+        // иначе следующий промпт выглядел бы как пустая команда.
+        if b == b'\n' && SKIP_LF.swap(false, Ordering::Relaxed) {
+            continue;
+        }
+        SKIP_LF.store(false, Ordering::Relaxed);
+        // Enter на последовательном терминале приходит как CR, в pipe/файле — как LF.
+        if b == b'\r' || b == b'\n' {
+            SKIP_LF.store(b == b'\r', Ordering::Relaxed);
+            write_console(b"\n");
             break;
         }
         if b == 8 || b == 127 {
             if n > 0 {
                 n -= 1;
-                write_raw(b"\x08 \x08");
+                write_console(b"\x08 \x08");
             }
             continue;
         }
         if b >= 0x20 && b < 0x7f {
             buf[n] = b;
             n += 1;
-            write_raw(&c);
+            write_console(&c);
         }
     }
     buf[n] = 0;

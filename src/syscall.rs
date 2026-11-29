@@ -57,6 +57,7 @@ pub const SYS_SPAWN: u64 = 37; // (name_ptr, name_len, arg0, arg1, max_prio) -> 
 pub const SYS_WAIT: u64 = 38; // (pid, timeout) -> x1 = exit code (0 = успех, ERR_TIMEOUT)
 pub const SYS_MEM_STATS: u64 = 39; // () -> x0 = allocated pages, x1 = free pages
 pub const SYS_KSTATS: u64 = 40; // () -> x0 = ipc calls, x1 = replies, x2 = context switches
+pub const SYS_WRITE_RAW: u64 = 41; // (ptr, len) -> len | err; вывод без префикса "[pid N]" (шелл)
 
 /// Окно для отображения разделяемой памяти в пользовательском адресном пространстве.
 pub const SHM_BASE: usize = USER_BASE + 0x10_0000;
@@ -165,6 +166,26 @@ fn sys_write(ptr: usize, len: usize) -> u64 {
     match core::str::from_utf8(&buf[..len]) {
         Ok(s) => kprint!("[pid {}] {}", pid, s),
         Err(_) => kprint!("[pid {}] <non-utf8>\n", pid),
+    }
+    len as u64
+}
+
+/// Как SYS_WRITE, но без префикса `[pid N]`: нужен интерактивному шеллу
+/// для промпта, эха ввода и вывода файлов.
+fn sys_write_raw(tf: &mut TrapFrame, pid: usize) -> u64 {
+    let ptr = tf.x[0] as usize;
+    let len = core::cmp::min(tf.x[1] as usize, 256);
+    if len == 0 || len > 256 {
+        return ERR;
+    }
+    let Some(asp) = asp_of(pid) else { return ERR };
+    let mut buf = [0u8; 256];
+    if !asp.copy_from_user(ptr, &mut buf[..len]) {
+        return ERR;
+    }
+    match core::str::from_utf8(&buf[..len]) {
+        Ok(s) => kprint!("{}", s),
+        Err(_) => return ERR,
     }
     len as u64
 }
@@ -571,6 +592,7 @@ fn dispatch(tf: &mut TrapFrame) -> u64 {
             0
         }
         SYS_WRITE => sys_write(tf.x[0] as usize, tf.x[1] as usize),
+        SYS_WRITE_RAW => sys_write_raw(tf, pid),
         SYS_EXIT => {
             kprintln!("[kernel] pid {} exited with code {}", pid, tf.x[0]);
             proc::kill_process(pid, tf.x[0])

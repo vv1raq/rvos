@@ -127,30 +127,13 @@ fn try_load_from_ufs() -> bool {
     let cpio_size = size - cpio_offset;
     let data = unsafe { slice::from_raw_parts(cpio_ptr, cpio_size) };
 
-    // Распаковываем gzip, если нужно
-    static mut GUNZIP_BUF: [u8; MAX_UNCOMPRESSED] = [0; MAX_UNCOMPRESSED];
-    let uncompressed = if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-        let out_len = match gunzip(data, unsafe { &mut GUNZIP_BUF }) {
-            Some(len) => len,
-            None => {
-                crate::kprintln!("initramfs: gzip decompress failed");
-                return false;
-            }
-        };
-        unsafe { &GUNZIP_BUF[..out_len] }
-    } else {
-        if cpio_size > MAX_UNCOMPRESSED {
-            crate::kprintln!("initramfs: uncompressed cpio too large ({} > {})", cpio_size, MAX_UNCOMPRESSED);
-            return false;
-        }
-        unsafe {
-            GUNZIP_BUF[..cpio_size].copy_from_slice(data);
-            &GUNZIP_BUF[..cpio_size]
-        }
+    let Some(uncompressed) = decompress(data) else {
+        crate::kprintln!("initramfs: decompress failed");
+        return false;
     };
 
     // Парсим cpio
-    parse_cpio(unsafe { core::mem::transmute::<&[u8], &'static [u8]>(uncompressed) });
+    parse_cpio(uncompressed);
     crate::kprintln!("initramfs: loaded {} files from UFS ESP", unsafe { FILES_COUNT });
     true
 }
@@ -188,34 +171,43 @@ pub fn init(fdt: &crate::fdt::BootInfo) {
     let first_bytes = unsafe { core::slice::from_raw_parts(dst as *const u8, core::cmp::min(size, 32)) };
     crate::kprintln!("initramfs: first 32 bytes: {:02x?}", first_bytes);
 
-    // Распаковываем gzip, если нужно. Всегда используем статический буфер,
-    // чтобы данные файлов жили там и ссылки на них были 'static.
+    // Данные уже лежат в памяти из PMM (dst), поэтому дополнительный
+    // статический буфер не нужен: PMM-память не освобождается.
     let data = unsafe { slice::from_raw_parts(dst as *const u8, size) };
-    static mut GUNZIP_BUF: [u8; MAX_UNCOMPRESSED] = [0; MAX_UNCOMPRESSED];
-    let uncompressed = if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-        let out_len = match gunzip(data, unsafe { &mut GUNZIP_BUF }) {
-            Some(len) => len,
-            None => {
-                crate::kprintln!("initramfs: gzip decompress failed");
-                return;
-            }
-        };
-        unsafe { &GUNZIP_BUF[..out_len] }
-    } else {
-        // Копируем несжатые данные в статический буфер.
-        if size > MAX_UNCOMPRESSED {
-            crate::kprintln!("initramfs: uncompressed data too large ({} > {})", size, MAX_UNCOMPRESSED);
-            return;
-        }
-        unsafe {
-            GUNZIP_BUF[..size].copy_from_slice(data);
-            &GUNZIP_BUF[..size]
-        }
+    let Some(uncompressed) = decompress(data) else {
+        crate::kprintln!("initramfs: decompress failed");
+        return;
     };
 
-    // SAFETY: uncompressed указывает на статический GUNZIP_BUF.
-    parse_cpio(unsafe { core::mem::transmute::<&[u8], &'static [u8]>(uncompressed) });
+    parse_cpio(uncompressed);
     crate::kprintln!("initramfs: loaded {} files", unsafe { FILES_COUNT });
+}
+
+/// Возвращает распакованный cpio, живущий в PMM-памяти (никогда не освобождается).
+/// Несжатые данные используются на месте, gzip распаковывается в свежий буфер.
+fn decompress(data: &[u8]) -> Option<&'static [u8]> {
+    if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+        // Пробуем ёмкости от разумной стартовой до MAX_UNCOMPRESSED.
+        let mut cap = core::cmp::max(data.len().saturating_mul(16), 1 << 20);
+        cap = core::cmp::min(cap, MAX_UNCOMPRESSED);
+        loop {
+            let dst = pmm::alloc_contiguous(cap)?;
+            let out = unsafe { slice::from_raw_parts_mut(dst as *mut u8, cap) };
+            if let Some(len) = gunzip(data, out) {
+                return Some(unsafe { slice::from_raw_parts(dst as *const u8, len) });
+            }
+            if cap >= MAX_UNCOMPRESSED {
+                return None;
+            }
+            cap = core::cmp::min(cap.saturating_mul(2), MAX_UNCOMPRESSED);
+        }
+    } else {
+        if data.len() > MAX_UNCOMPRESSED {
+            return None;
+        }
+        // SAFETY: буфер выделен из PMM и не освобождается, поэтому живёт вечно.
+        Some(unsafe { core::mem::transmute::<&[u8], &'static [u8]>(data) })
+    }
 }
 
 /// Поиск файла по имени (без ведущего '/').
@@ -300,7 +292,6 @@ fn gunzip(data: &[u8], out_buf: &mut [u8]) -> Option<usize> {
 fn parse_cpio(data: &'static [u8]) {
     let mut offset = 0;
     while offset < data.len() {
-        crate::kprintln!("initramfs: loop offset={}", offset);
         if offset + core::mem::size_of::<CpioHeader>() > data.len() {
             break;
         }

@@ -350,6 +350,7 @@ fn resolve_path(fs: &Fat32, path: &str) -> Result<Option<([u8;32], u32)>, ()> {
 }
 
 pub fn list_dir(path: &str, out: &mut [FsEntry; MAX_ENTRIES]) -> Result<usize, ()> {
+    crate::kprintln!("DBG list_dir: enter path='{}'", path);
     let fs = FS.lock();
     if !fs.mounted { crate::kprintln!("DBG list_dir: not mounted"); return Err(()); }
     crate::kprintln!("DBG list_dir: path='{}' root_cluster={}", path, fs.root_cluster);

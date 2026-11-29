@@ -98,6 +98,7 @@ fn print_help() {
     shout!("  echo <text>           - print text");
     shout!("  clear                 - clear screen (ANSI)");
     shout!("  exit                  - exit shell");
+    shout!("  fastfetch             - show system info");
 }
 
 fn cmd_ls(sh: &Shell, arg: &str) {
@@ -210,7 +211,28 @@ fn cmd_stat(sh: &Shell, arg: &str) {
     shout!("type: {}", if e.is_dir!=0 { "dir" } else { "file" });
     shout!("size: {}", e.size);
 }
+fn cmd_fastfetch(sh: &Shell) {
+    // Логотип v1ra
+    shout!("               _           ");
+    shout!(" __   ____   _/ |_ __ __ _ ");
+    shout!(" \\ \\ / /\\ \\ / / | '__/ _` |");
+    shout!("  \\ V /  \\ V /| | | | (_| |");
+    shout!("   \\_/    \\_/ |_|_|  \\__,_|");
+    shout!("");
 
+    // Информация о системе
+    shout!("  OS:      rvos (no_std)");
+    shout!("  Arch:    aarch64");
+    shout!("  Shell:   rvsh");
+    shout!("  CWD:     {}", sh.cwd_str());
+
+    let mut entries = [FsEntry { name: [0;12], size: 0, is_dir: 0 }; MAX_ENTRIES];
+    if let Some(n) = sys::fs_list("/", &mut entries) {
+        shout!("  Root:    {} entries", n);
+    }
+
+    shout!("  Colors:  \x1b[41m  \x1b[42m  \x1b[43m  \x1b[44m  \x1b[45m  \x1b[46m  \x1b[47m  \x1b[0m");
+}
 pub fn run() -> ! {
     shout!("rvsh: simple shell (type 'help')");
     let mut sh = Shell::new();
@@ -240,6 +262,7 @@ pub fn run() -> ! {
                     None => shout!("cd: no such path: {}", p),
                 }
             }
+            "fastfetch" | "neofetch" => cmd_fastfetch(&sh),
             "pwd" => shout!("{}", sh.cwd_str()),
             "cat" => cmd_cat(&sh, arg),
             "write" => cmd_write(&sh, arg, false),

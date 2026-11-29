@@ -544,6 +544,14 @@ fn read_capacity(d: &mut Dma, lun: u8) -> Result<(u64, u32), DriverError> {
 // ---- Probe ----
 
 fn ufs_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
+    // GCC (такты) и SMMU (bypass SID) должны быть пробнуты раньше UFS. Порядок probe
+    // идёт по узлам DTB, а не по регистрации драйверов, поэтому при необходимости откладываемся
+    // (до PROBED.swap, иначе повторный probe вернул бы AlreadyExists).
+    for compat in ["qcom,gcc-sm6375", "qcom,blair-gccsyscon", "qcom,qsmmu-v500"] {
+        if crate::platform::dependency_state(compat) == crate::platform::DepState::Pending {
+            return Err(DriverError::Defer);
+        }
+    }
     if PROBED.swap(true, Ordering::AcqRel) {
         return Err(DriverError::AlreadyExists);
     }

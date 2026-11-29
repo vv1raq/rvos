@@ -368,6 +368,7 @@ pub fn list_dir(path: &str, out: &mut [FsEntry; MAX_ENTRIES]) -> Result<usize, (
     let mut cl = dir_cluster;
     loop {
         let start = cluster_to_sector(&fs, cl);
+        crate::kprintln!("DBG list_dir: before read loop cl={} start={}", cl, start);
         for s in 0..fs.sectors_per_cluster {
             let mut sec = [0u8; SECTOR_SIZE];
             if let Err(_) = read_sector(start + s, &mut sec) { crate::kprintln!("DBG list_dir: read err cl={} sec={}", cl, start + s); return Err(()); }
@@ -392,7 +393,8 @@ pub fn list_dir(path: &str, out: &mut [FsEntry; MAX_ENTRIES]) -> Result<usize, (
                 count += 1;
             }
         }
-        match next_cluster(&fs, cl)? { Some(nc) => cl = nc, None => break }
+        crate::kprintln!("DBG list_dir: after sector loop cl={}", cl);
+        match next_cluster(&fs, cl) { Ok(Some(nc)) => cl = nc, Ok(None) => break, Err(_) => { crate::kprintln!("DBG list_dir: next_cluster ERR cl={}", cl); return Err(()); } }
     }
     Ok(count)
 }

@@ -105,14 +105,14 @@ fn cmd_ls(sh: &Shell, arg: &str) {
     let mut pbuf = [0u8; MAX_PATH];
     let plen = if arg.is_empty() { sh.resolve(".", &mut pbuf) } else { sh.resolve(arg, &mut pbuf) };
     let path = path_str(&pbuf, plen);
-    let mut entries = [FsEntry { name: [0;12], size: 0, is_dir: 0 }; MAX_ENTRIES];
+    let mut entries = [FsEntry { name: [0;32], size: 0, is_dir: 0 }; MAX_ENTRIES];
     let Some(n) = sys::fs_list(path, &mut entries) else {
         shout!("ls: cannot access '{}'", path);
         return;
     };
     for i in 0..n {
         let e = &entries[i];
-        let name_len = e.name.iter().position(|&c| c==0).unwrap_or(12);
+        let name_len = e.name.iter().position(|&c| c==0).unwrap_or(32);
         let name = core::str::from_utf8(&e.name[..name_len]).unwrap_or("?");
         if e.is_dir != 0 {
             shout!("{:<12}  <DIR>", name);
@@ -172,7 +172,8 @@ fn cmd_touch(sh: &Shell, arg: &str) {
     let plen = sh.resolve(arg, &mut pbuf);
     let path = path_str(&pbuf, plen);
     if sys::fs_stat(path).is_some() { shout!("ok"); return; }
-    if sys::fs_write(path, &[]) { shout!("ok"); } else { shout!("touch: failed '{}'", path); }
+    let empty = [0u8; 1];
+    if sys::fs_write(path, &empty[..0]) { shout!("ok"); } else { shout!("touch: failed '{}'", path); }
 }
 
 fn cmd_rm(sh: &Shell, arg: &str) {
@@ -226,7 +227,7 @@ fn cmd_fastfetch(sh: &Shell) {
     shout!("  Shell:   rvsh");
     shout!("  CWD:     {}", sh.cwd_str());
 
-    let mut entries = [FsEntry { name: [0;12], size: 0, is_dir: 0 }; MAX_ENTRIES];
+    let mut entries = [FsEntry { name: [0;32], size: 0, is_dir: 0 }; MAX_ENTRIES];
     if let Some(n) = sys::fs_list("/", &mut entries) {
         shout!("  Root:    {} entries", n);
     }

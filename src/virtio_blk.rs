@@ -47,6 +47,9 @@ const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
 
 const QUEUE_SIZE: usize = 8;
+/// Предел опроса в `do_io` (~1–2 с в TCG). Запоздалое завершение на диске
+/// (WSL/drvfs) не должно обрывать запрос слишком рано.
+const MAX_POLL_SPINS: u64 = 200_000_000;
 pub const SECTOR_SIZE: usize = 512;
 
 #[repr(C, align(16))]
@@ -294,7 +297,6 @@ pub fn capacity_sectors() -> u64 {
 
 fn do_io(sector: u64, buf: &mut [u8; SECTOR_SIZE], write: bool) -> Result<(), ()> {
     let mut dev = BLK.lock();
-    crate::kprintln!("DBG do_io: sec={} write={} ready={} cap={}", sector, write, dev.ready, dev.capacity_sectors);
     if !dev.ready || sector >= dev.capacity_sectors {
         return Err(());
     }
@@ -319,32 +321,45 @@ fn do_io(sector: u64, buf: &mut [u8; SECTOR_SIZE], write: bool) -> Result<(), ()
     let avail_idx = dev.avail.idx;
     dev.avail.ring[(avail_idx as usize) % QUEUE_SIZE] = 0;
     fence(Ordering::SeqCst);
-    dev.avail.idx = avail_idx.wrapping_add(1);
+    let target = avail_idx.wrapping_add(1);
+    dev.avail.idx = target;
     fence(Ordering::SeqCst);
     unsafe { mmio_write32(dev.base, MMIO_QUEUE_NOTIFY, 0); }
 
-    for _ in 0..5_000_000 {
-        fence(Ordering::SeqCst);
-        let used_idx = unsafe { read_volatile(&dev.used.idx) };
-        if used_idx != dev.last_used_idx {
-            crate::kprintln!("DBG poll: sec={} used={} last={} status={:#x} avail={}", sector, used_idx, dev.last_used_idx, dev.status, dev.avail.idx);
-            dev.last_used_idx = used_idx;
-            unsafe {
-                let st = mmio_read32(dev.base, MMIO_INTERRUPT_STATUS);
-                if st != 0 { mmio_write32(dev.base, MMIO_INTERRUPT_ACK, st); }
-            }
-            if dev.status == VIRTIO_BLK_S_OK {
-                if !write {
-                    buf.copy_from_slice(&dev.data);
-                }
-                return Ok(());
-            }
-            crate::kprintln!("DBG do_io: bad status sec={} status={:#x} used={} last={} avail={}", sector, dev.status, used_idx, dev.last_used_idx, dev.avail.idx);
+    // Ждём завершения именно этого запроса: used.idx догоняет avail.idx.
+    // Запоздалые завершения прошлых (таймаутных) запросов не выдаются за наши.
+    // Опрос без барьера в цикле; барьер нужен только после обнаружения завершения.
+    let mut spins = 0u64;
+    loop {
+        if unsafe { read_volatile(&dev.used.idx) } == target {
+            break;
+        }
+        if spins >= MAX_POLL_SPINS {
+            crate::kprintln!(
+                "VBLK timeout: sec={} used={} target={} status={:#x}",
+                sector,
+                unsafe { read_volatile(&dev.used.idx) },
+                target,
+                dev.status
+            );
             return Err(());
         }
+        spins += 1;
         core::hint::spin_loop();
     }
-    crate::kprintln!("DBG do_io: timeout sec={} used={} last={} status={:#x} avail={}", sector, unsafe { read_volatile(&dev.used.idx) }, dev.last_used_idx, dev.status, dev.avail.idx);
+    fence(Ordering::SeqCst);
+    dev.last_used_idx = target;
+    unsafe {
+        let st = mmio_read32(dev.base, MMIO_INTERRUPT_STATUS);
+        if st != 0 { mmio_write32(dev.base, MMIO_INTERRUPT_ACK, st); }
+    }
+    if dev.status == VIRTIO_BLK_S_OK {
+        if !write {
+            buf.copy_from_slice(&dev.data);
+        }
+        return Ok(());
+    }
+    crate::kprintln!("VBLK bad status: sec={} status={:#x}", sector, dev.status);
     Err(())
 }
 

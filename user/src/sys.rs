@@ -383,7 +383,7 @@ pub fn read_line(buf: &mut [u8]) -> usize {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FsEntry {
-    pub name: [u8; 12],
+    pub name: [u8; 32],
     pub size: u32,
     pub is_dir: u32,
 }
@@ -411,7 +411,7 @@ pub fn fs_unlink(path: &str) -> bool {
 }
 
 pub fn fs_stat(path: &str) -> Option<FsEntry> {
-    let mut e = FsEntry { name: [0;12], size: 0, is_dir: 0 };
+    let mut e = FsEntry { name: [0;32], size: 0, is_dir: 0 };
     let r = svc(SYS_FS_STAT, path.as_ptr() as u64, path.len() as u64, &mut e as *mut _ as u64, 0, 0);
     if r[0] == u64::MAX { None } else { Some(e) }
 }

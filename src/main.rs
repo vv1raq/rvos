@@ -233,8 +233,8 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     // Пробирование драйверов: GCC -> SPMI -> PMIC -> UART -> UFS
     platform::platform_drivers_init();
 
-    // ---- virtio-blk + FAT32 ----
-    // Монтируем FAT32 поверх первого найденного virtio-blk (polling, v1/v2).
+    // ---- virtio-blk + ext2 ----
+    // Монтируем ext2 поверх первого найденного virtio-blk (polling, v1/v2).
     // virtio_blk::init сканирует FDT-узлы virtio-mmio и инициализирует устройство.
     virtio_blk::init(&info);
     fs::init();

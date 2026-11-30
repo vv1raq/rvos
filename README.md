@@ -29,7 +29,7 @@ vv1raos does not depend on Android or Linux. It is a `#![no_std]`, `#![no_main]`
 - GICv3 with an SGI self-test, Generic Timer at 100 Hz
 - SMP: up to 4 cores started via PSCI `CPU_ON`, per-CPU state, IPIs, a priority scheduler with preemption
 - cpio `initramfs`; the kernel hands off to `init` (PID 1) in EL0, which starts services, tests and the shell
-- FAT32 over a polled virtio-blk driver (v1/v2): mount plus `ls`, read, write/create/truncate, `mkdir`, `rm`, `stat`, `rename` on the block volume
+- ext2 over a polled virtio-blk driver (v1/v2): mount plus `ls`, read, write/create/truncate, `mkdir`, `rm`, `stat`, `rename` on the block volume
 - Platform device model driven by the DTB, with drivers registered through `.init_array` (see [Platform driver model](#platform-driver-model))
 - SM6375 drivers: GCC clocks, SPMI, PMIC, GENI UART, TLMM pinmux, Apps SMMU (SID bypass), UFS, GPT, clock-tree verification, and a PMIC vibration-motor indicator for headless boot diagnostics
 - Exception handler that dumps registers, a frame-pointer backtrace, stack words and the faulting process's page-table walk
@@ -42,6 +42,7 @@ vv1raos does not depend on Android or Linux. It is a `#![no_std]`, `#![no_main]`
 - `make`
 - `qemu-system-aarch64` (for `run`, `run-el2`, `run-dtb`)
 - `mkbootimg` (for `bootimg` and `bootimg-qemu`)
+- `e2fsprogs` (`mkfs.ext2`) for the test ext2 volume `ext2.img`
 
 ```sh
 rustup target add aarch64-unknown-none-softfloat
@@ -61,6 +62,7 @@ The Makefile puts `~/.cargo/bin` first in `PATH`, so rustup's `cargo` is used in
 | `make run-dtb`     | Run under QEMU with `fake_sm6375.dtb`, a DTB shaped like the SM6375 one (see `gen_fake_dtb.py`)       |
 | `make bootimg`     | Build `boot.img` (header v4) for `fastboot boot boot.img` on the Poco X4 Pro                          |
 | `make bootimg-qemu`| Build `boot-qemu.img` (header v4) with the QEMU `virt` base address `0x40000000`                      |
+| `make clean-disk`  | Delete `ext2.img`; the next `make build` formats a fresh 64 MiB ext2 volume                          |
 
 The kernel ELF is `target/aarch64-unknown-none-softfloat/release/mk` (the crate is named `mk`). Release builds use `opt-level = "s"`, LTO and `panic = "abort"`.
 
@@ -84,7 +86,7 @@ Target: Poco X4 Pro (SM6375 / Blair).
 | `src/boot.S`          | Entry point, arm64 image header, EL2 → EL1, vector table, secondary-CPU entry                   |
 | `linker.ld`           | Linker script; `.init_array` is collected explicitly and run from `kernel_main`                 |
 | `src/*.rs` | Kernel modules: `fdt`, `mmu`, `pmm`, `mem`, `aspace`, `gic`, `irq`, `timer`, `smp`, `sched`, `proc`, `elf`, `syscall`, `ipc`, `port`, `shm`, `obj`, `initramfs`, `platform`, `uart`, `console`, `wdt`, `sync`, `config`, `fs`, `virtio_blk` |
-| `src/fs.rs`, `src/virtio_blk.rs` | FAT32 over a polled virtio-blk driver (v1/v2). Declared in `main.rs` and mounted at boot (`virtio_blk::init` → `fs::init`) |
+| `src/fs.rs`, `src/virtio_blk.rs` | ext2 over a polled virtio-blk driver (v1/v2). Declared in `main.rs` and mounted at boot (`virtio_blk::init` → `fs::init`) |
 | `src/drivers/`        | SM6375 drivers: `gcc_sm6375`, `spmi`, `pmic_sm6375`, `geni_uart`, `msm_uart`, `pinmux`, `smmu`, `ufs`, `gpt`, `clock_verify`, `vibro` |
 | `user/`               | Independent userspace crate `vv1raos-user` (selftest, shell)                                    |
 | `make_initramfs.rs`   | Host tool that builds the cpio initramfs                                                        |
@@ -207,6 +209,16 @@ The kernel finds the ramdisk through `/chosen` (`linux,initrd-start` and `linux,
 - The archive is expanded into a static 64 MiB buffer.
 - Up to 32 files, with names up to 63 bytes. Empty files are skipped.
 - `spawn` looks for `bin/<name>`, then `<name>`, then `sbin/<name>`.
+
+### Filesystem (ext2)
+
+`src/fs.rs` is a small ext2 (rev 1) implementation on top of the polled virtio-blk driver. It mounts the first block device at boot; `make build` creates a 64 MiB `ext2.img` with `mkfs.ext2` when the image is missing. The shell exposes `ls`, `cat`, `write`/`append`, `touch`, `mkdir`, `rm`, `cp`, `mv` and `stat` on that volume.
+
+- Layout: 1–4 KiB blocks, classic group descriptors, direct and single-indirect blocks, `filetype` directory entries, 32-bit file sizes.
+- Operations: path lookup, read, create/truncate, `mkdir` (with `.` and `..`), `unlink` of files and empty directories, `rename` within and across directories (a moved directory gets its `..` updated).
+- Limits: names up to 31 bytes (the `FsEntry` syscall ABI), files up to 64 KiB (`read`/`write` syscall buffers are 4 KiB), no double/triple indirect blocks, no `dir_index` (htree) lookup, no extents or xattrs. The volume is not journaled — that would be ext3.
+- `dir_index`, `sparse_super`, `resize_inode` and similar features created by `mkfs.ext2` are safe to leave enabled: small directories are stored linearly and the kernel writes the bitmaps/group descriptors itself.
+- `make clean-disk` removes the image; the next build formats a fresh one.
 
 ## UFS driver (SM6375)
 

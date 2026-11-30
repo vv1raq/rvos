@@ -11,16 +11,19 @@ ELF     := target/$(TARGET)/release/mk
 BIN     := kernel.bin
 OBJCOPY ?= $(shell find $(shell rustc --print sysroot) -name llvm-objcopy | head -n1)
 INITRD  := initramfs.cpio
-FAT32   := fat32.img
+EXT2    := ext2.img
 
 MACH    := virt,gic-version=3
-QEMU    := qemu-system-aarch64 -cpu max -m 512M -smp 4 -serial stdio -initrd $(INITRD) -kernel $(BIN) -drive if=none,file=$(FAT32),format=raw,cache=writethrough,id=hd0 -device virtio-blk-device,drive=hd0
+QEMU    := qemu-system-aarch64 -cpu max -m 512M -smp 4 -serial stdio -initrd $(INITRD) -kernel $(BIN) -drive if=none,file=$(EXT2),format=raw,cache=writethrough,id=hd0 -device virtio-blk-device,drive=hd0
 
-$(FAT32):
-> dd if=/dev/zero of=$(FAT32) bs=1M count=64 status=none
-> mkfs.fat -F 32 -n VV1RAOS $(FAT32) >/dev/null
+# Пустой ext2-том для virtio-blk (нужен e2fsprogs). Том не пересоздаётся, пока
+# файл существует: данные, записанные ядром, сохраняются между запусками.
+# Полностью очистить: `make clean-disk`.
+$(EXT2):
+> truncate -s 64M $(EXT2)
+> mkfs.ext2 -F -q -L VV1RAOS -b 1024 -I 256 $(EXT2)
 
-build: $(FAT32)
+build: $(EXT2)
 > cd user && cargo build --release
 > cargo build --release
 > $(OBJCOPY) -O binary $(ELF) $(BIN)
@@ -52,6 +55,6 @@ bootimg-qemu: build initramfs
 > mkbootimg --header_version 4 --kernel $(BIN) --ramdisk $(INITRD) --base 0x40000000 --pagesize 4096 --kernel_offset 0x80000 --tags_offset 0x01E00000 --os_version 14.0.0 --os_patch_level 2026-11 -o boot-qemu.img
 
 clean-disk:
-> rm -f $(FAT32)
+> rm -f $(EXT2) fat32.img
 
 .PHONY: build initramfs run run-el2 run-dtb bootimg bootimg-qemu clean-disk

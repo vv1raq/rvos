@@ -28,7 +28,7 @@ vv1raos не зависит от Android или Linux. Это ядро `#![no_st
 - GICv3 с самотестом SGI, Generic Timer на 100 Гц
 - SMP: до 4 ядер, запускаемых через PSCI `CPU_ON`, per-CPU состояние, IPI, приоритетный планировщик с вытеснением
 - cpio `initramfs`; ядро передаёт управление `init` (PID 1) в EL0, который запускает сервисы, тесты и оболочку
-- FAT32 поверх polled-драйвера virtio-blk (v1/v2): монтирование, `ls`, чтение, запись/создание/truncate, `mkdir`, `rm`, `stat`, `rename` на блок-томе
+- ext2 поверх polled-драйвера virtio-blk (v1/v2): монтирование, `ls`, чтение, запись/создание/truncate, `mkdir`, `rm`, `stat`, `rename` на блок-томе
 - Модель платформенных устройств на основе DTB, драйверы регистрируются через `.init_array` (см. раздел «Модель платформенных драйверов»)
 - Драйверы SM6375: GCC clocks, SPMI, PMIC, GENI UART, TLMM pinmux, Apps SMMU (обход SID), UFS, GPT, верификация дерева тактовых сигналов и вибромотор как индикатор для диагностики загрузки без консоли
 - Обработчик исключений, выводящий регистры, backtrace по указателю кадра, слова стека и обход таблиц страниц упавшего процесса
@@ -41,6 +41,7 @@ vv1raos не зависит от Android или Linux. Это ядро `#![no_st
 - `make`.
 - `qemu-system-aarch64` (для `run`, `run-el2`, `run-dtb`).
 - `mkbootimg` (для `bootimg` и `bootimg-qemu`).
+- `e2fsprogs` (`mkfs.ext2`) для тестового ext2-тома `ext2.img`.
 
 ```sh
 rustup target add aarch64-unknown-none-softfloat
@@ -60,6 +61,7 @@ Makefile ставит `~/.cargo/bin` первым в `PATH`, чтобы испо
 | `make run-dtb` | Запуск в QEMU с `fake_sm6375.dtb` — DTB, повторяющим структуру реального SM6375 (см. `gen_fake_dtb.py`) |
 | `make bootimg` | Собирает `boot.img` (header v4) для `fastboot boot boot.img` на Poco X4 Pro |
 | `make bootimg-qemu` | Собирает `boot-qemu.img` (header v4) с базовым адресом QEMU `virt` `0x40000000` |
+| `make clean-disk` | Удаляет `ext2.img`; следующий `make build` создаёт чистый ext2-том на 64 MiB |
 
 ELF ядра — `target/aarch64-unknown-none-softfloat/release/mk` (крейт называется `mk`). Release-сборки используют `opt-level = "s"`, LTO и `panic = "abort"`.
 
@@ -83,7 +85,7 @@ ELF ядра — `target/aarch64-unknown-none-softfloat/release/mk` (крейт 
 | `src/boot.S` | Точка входа, заголовок образа arm64, EL2 → EL1, таблица векторов, вход вторичных CPU |
 | `linker.ld` | Линкер-скрипт; `.init_array` собирается явно и запускается из `kernel_main` |
 | `src/*.rs` | Модули ядра: `fdt`, `mmu`, `pmm`, `mem`, `aspace`, `gic`, `irq`, `timer`, `smp`, `sched`, `proc`, `elf`, `syscall`, `ipc`, `port`, `shm`, `obj`, `initramfs`, `platform`, `uart`, `console`, `wdt`, `sync`, `config`, `fs`, `virtio_blk` |
-| `src/fs.rs`, `src/virtio_blk.rs` | FAT32 поверх polled-драйвера virtio-blk (v1/v2). Объявлены в `main.rs` и монтируются при загрузке (`virtio_blk::init` → `fs::init`) |
+| `src/fs.rs`, `src/virtio_blk.rs` | ext2 поверх polled-драйвера virtio-blk (v1/v2). Объявлены в `main.rs` и монтируются при загрузке (`virtio_blk::init` → `fs::init`) |
 | `src/drivers/` | Драйверы SM6375: `gcc_sm6375`, `spmi`, `pmic_sm6375`, `geni_uart`, `msm_uart`, `pinmux`, `smmu`, `ufs`, `gpt`, `clock_verify`, `vibro` |
 | `user/` | Независимый крейт userspace `vv1raos-user` (selftest, shell) |
 | `make_initramfs.rs` | Хостовый инструмент для сборки cpio initramfs |
@@ -206,6 +208,16 @@ ELF ядра — `target/aarch64-unknown-none-softfloat/release/mk` (крейт 
 - Архив разворачивается в статический буфер 64 MiB.
 - До 32 файлов, имена до 63 байт. Пустые файлы пропускаются.
 - `spawn` ищет `bin/<name>`, затем `<name>`, затем `sbin/<name>`.
+
+### Файловая система (ext2)
+
+`src/fs.rs` — небольшая реализация ext2 (rev 1) поверх polled-драйвера virtio-blk. При загрузке монтируется первое блочное устройство; `make build` создаёт `ext2.img` на 64 MiB через `mkfs.ext2`, если образа нет. Шелл работает с томом командами `ls`, `cat`, `write`/`append`, `touch`, `mkdir`, `rm`, `cp`, `mv`, `stat`.
+
+- Формат: блоки 1–4 КиБ, классические group descriptors, прямые и single-indirect блоки, записи каталога с `filetype`, 32-битные размеры файлов.
+- Операции: поиск по пути, чтение, создание/truncate, `mkdir` (с `.` и `..`), `unlink` файлов и пустых каталогов, `rename` внутри и между каталогами (у перенесённого каталога обновляется `..`).
+- Ограничения: имена до 31 байта (ABI `FsEntry`), файлы до 64 КиБ (буферы syscall `read`/`write` — 4 КиБ), нет double/triple indirect, нет поиска по `dir_index` (htree), нет extent'ов и xattr. Том не журналируется — для этого нужен ext3.
+- Включённые `mkfs.ext2` возможности (`dir_index`, `sparse_super`, `resize_inode` и т.п.) оставлены как есть: небольшие каталоги хранятся линейно, а битмапы и group descriptors ядро обновляет само.
+- `make clean-disk` удаляет образ; следующая сборка форматирует новый.
 
 ## Драйвер UFS (SM6375)
 

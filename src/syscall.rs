@@ -589,7 +589,7 @@ fn sys_kstats(tf: &mut TrapFrame) -> u64 {
     calls as u64
 }
 
-// ---- Файловая система: FAT32 поверх virtio-blk ----
+// ---- Файловая система: ext2 поверх virtio-blk ----
 
 fn read_user_str<'a>(pid: usize, ptr: usize, len: usize, buf: &'a mut [u8; 128]) -> Result<&'a str, u64> {
     *buf = read_user_path(pid, ptr, len)?;
@@ -609,17 +609,18 @@ fn sys_fs_list(tf: &mut TrapFrame) -> u64 {
     let asp = AddressSpace { root, asid };
     let mut entries = [fs::FsEntry::empty(); 64];
     let cnt = match fs::list_dir(s, &mut entries) { Ok(c) => c, Err(_) => return ERR };
-    let mut buf = [0u8; 64 * 20];
+    // 40-byte wire format: name[32], size u32, is_dir u32.
+    let mut buf = [0u8; 64 * 40];
     let max = core::cmp::min(cnt, 64);
     for i in 0..max {
         let e = entries[i];
-        let mut ent = [0u8; 20];
-        ent[..12].copy_from_slice(&e.name);
-        ent[12..16].copy_from_slice(&e.size.to_le_bytes());
-        ent[16..20].copy_from_slice(&(e.is_dir as u32).to_le_bytes());
-        buf[i * 20..(i + 1) * 20].copy_from_slice(&ent);
+        let mut ent = [0u8; 40];
+        ent[..32].copy_from_slice(&e.name);
+        ent[32..36].copy_from_slice(&e.size.to_le_bytes());
+        ent[36..40].copy_from_slice(&(e.is_dir as u32).to_le_bytes());
+        buf[i * 40..(i + 1) * 40].copy_from_slice(&ent);
     }
-    if !asp.copy_to_user(out_ptr, &buf[..max * 20]) { return ERR; }
+    if !asp.copy_to_user(out_ptr, &buf[..max * 40]) { return ERR; }
     max as u64
 }
 
@@ -693,10 +694,10 @@ fn sys_fs_stat(tf: &mut TrapFrame) -> u64 {
     let Some((root, asid)) = proc::root_of(pid) else { return ERR };
     let asp = AddressSpace { root, asid };
     let e = match fs::stat(s) { Ok(e) => e, Err(_) => return ERR };
-    let mut ent = [0u8; 20];
-    ent[..12].copy_from_slice(&e.name);
-    ent[12..16].copy_from_slice(&e.size.to_le_bytes());
-    ent[16..20].copy_from_slice(&(e.is_dir as u32).to_le_bytes());
+    let mut ent = [0u8; 40];
+    ent[..32].copy_from_slice(&e.name);
+    ent[32..36].copy_from_slice(&e.size.to_le_bytes());
+    ent[36..40].copy_from_slice(&(e.is_dir as u32).to_le_bytes());
     if !asp.copy_to_user(tf.x[2] as usize, &ent) { return ERR; }
     0
 }

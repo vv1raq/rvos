@@ -1,285 +1,718 @@
-//! Minimal FAT32 filesystem on top of virtio-blk.
-//! Supports: ls, read, write/create/truncate, mkdir, rm (files/empty dirs), stat.
-//! Limitations: 8.3 names only, no long filenames, single mounted volume, small fixed buffers.
+//! Minimal ext2 (rev 1) filesystem on top of the polled virtio-blk driver.
+//!
+//! Supports: mount, `ls`, read, write/create/truncate, `mkdir`, `rm` (files and
+//! empty directories), `stat`, `rename`.
+//!
+//! On-disk format: block size 1..4 KiB, 32-bit file sizes, classic group
+//! descriptors, direct and single-indirect blocks, filetype directory entries.
+//! Not supported: double/triple indirect blocks, htree (`dir_index`) lookups,
+//! extended attributes, sparse writes, >4 GiB files. Names are limited to 31
+//! bytes (the `FsEntry` ABI), so longer entries are not shown by `ls` and
+//! cannot be opened.
 use crate::{
     sync::SpinLock,
     virtio_blk::{self, SECTOR_SIZE},
 };
 
-const MAX_PATH: usize = 128;
-const MAX_NAME: usize = 12; // 8.3 + null
+pub const MAX_PATH: usize = 128;
+pub const MAX_NAME: usize = 32; // 31 bytes + NUL
+const MAX_PARTS: usize = 16;
 const MAX_ENTRIES: usize = 64;
-const CLUSTER_BUF_SECTORS: usize = 8;
+const MAX_BLOCK_SIZE: usize = 4096;
+const MAX_INODE_SIZE: usize = 256;
 const MAX_FILE_SIZE: usize = 64 * 1024;
+
+const EXT2_MAGIC: u16 = 0xEF53;
+const ROOT_INO: u32 = 2;
+const INCOMPAT_FILETYPE: u32 = 0x0002;
+
+const S_IFMT: u16 = 0xF000;
+const S_IFREG: u16 = 0x8000;
+const S_IFDIR: u16 = 0x4000;
+const PERM_FILE: u16 = 0o644;
+const PERM_DIR: u16 = 0o755;
+
+// Inode field offsets.
+const INO_MODE: usize = 0;
+const INO_SIZE: usize = 4;
+const INO_LINKS: usize = 26;
+const INO_BLOCKS: usize = 28;
+const INO_BLOCK: usize = 40; // i_block[15]
+const INO_SIZE_HIGH: usize = 108;
+
+// Directory entry file types.
+const FT_REG: u8 = 1;
+const FT_DIR: u8 = 2;
 
 #[derive(Clone, Copy)]
 pub struct FsEntry {
     pub name: [u8; MAX_NAME],
     pub size: u32,
     pub is_dir: bool,
-    pub cluster: u32,
+    pub ino: u32,
 }
 
 impl FsEntry {
     pub const fn empty() -> Self {
-        Self { name: [0; MAX_NAME], size: 0, is_dir: false, cluster: 0 }
+        Self { name: [0; MAX_NAME], size: 0, is_dir: false, ino: 0 }
     }
+
     pub fn name_str(&self) -> &str {
         let n = self.name.iter().position(|&c| c == 0).unwrap_or(MAX_NAME);
         core::str::from_utf8(&self.name[..n]).unwrap_or("?")
     }
 }
 
-struct Fat32 {
+struct Ext2 {
     mounted: bool,
-    bytes_per_sector: u32,
-    sectors_per_cluster: u32,
-    reserved_sectors: u32,
-    fat_count: u32,
-    sectors_per_fat: u32,
-    root_cluster: u32,
-    fat_start: u32,
-    data_start: u32,
-    total_sectors: u32,
+    block_size: u32,
+    first_data_block: u32,
+    blocks_per_group: u32,
+    inodes_per_group: u32,
+    inode_size: u32,
+    blocks_count: u32,
+    inodes_count: u32,
+    groups: u32,
+    filetype: bool,
+    free_blocks: u32,
+    free_inodes: u32,
 }
 
-impl Fat32 {
+impl Ext2 {
     const fn new() -> Self {
         Self {
-            mounted: false, bytes_per_sector: 512, sectors_per_cluster: 1, reserved_sectors: 0,
-            fat_count: 2, sectors_per_fat: 0, root_cluster: 2, fat_start: 0, data_start: 0, total_sectors: 0,
+            mounted: false,
+            block_size: 1024,
+            first_data_block: 1,
+            blocks_per_group: 0,
+            inodes_per_group: 0,
+            inode_size: 128,
+            blocks_count: 0,
+            inodes_count: 0,
+            groups: 0,
+            filetype: false,
+            free_blocks: 0,
+            free_inodes: 0,
         }
     }
 }
 
-static FS: SpinLock<Fat32> = SpinLock::new(Fat32::new());
+static FS: SpinLock<Ext2> = SpinLock::new(Ext2::new());
 
-fn read_sector(sec: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), ()> {
-    virtio_blk::read_sector(sec as u64, buf)
+fn le16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
 }
-fn write_sector(sec: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), ()> {
-    virtio_blk::write_sector(sec as u64, buf)
+fn le32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
-
-fn le16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
-fn le32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o+1], b[o+2], b[o+3]]) }
-fn set_le16(b: &mut [u8], o: usize, v: u16) { let x=v.to_le_bytes(); b[o]=x[0]; b[o+1]=x[1]; }
-fn set_le32(b: &mut [u8], o: usize, v: u32) { let x=v.to_le_bytes(); b[o]=x[0]; b[o+1]=x[1]; b[o+2]=x[2]; b[o+3]=x[3]; }
-
-pub fn init() {
-    if !virtio_blk::is_ready() {
-        crate::kprintln!("FS   no block device, FAT32 not mounted");
-        return;
-    }
-    let mut sec = [0u8; SECTOR_SIZE];
-    if read_sector(0, &mut sec).is_err() { crate::kprintln!("FS   cannot read sector 0"); return; }
-    let mut bpb_sec = 0u32;
-    // MBR?
-    if sec[510] == 0x55 && sec[511] == 0xAA && sec[0x1BE + 4] != 0 {
-        let part_type = sec[0x1BE + 4];
-        let lba = le32(&sec, 0x1BE + 8);
-        if matches!(part_type, 0x0B | 0x0C | 0x06 | 0x04 | 0x0E) && lba > 0 {
-            bpb_sec = lba;
-            if read_sector(bpb_sec, &mut sec).is_err() { crate::kprintln!("FS   cannot read BPB"); return; }
-        }
-    }
-    if sec[510] != 0x55 || sec[511] != 0xAA {
-        crate::kprintln!("FS   no FAT32 signature"); return;
-    }
-    let bps = le16(&sec, 11) as u32;
-    let spc = sec[13] as u32;
-    let reserved = le16(&sec, 14) as u32;
-    let fats = sec[16] as u32;
-    let spf16 = le16(&sec, 22) as u32;
-    let spf32 = le32(&sec, 36);
-    let spf = if spf16 != 0 { spf16 } else { spf32 };
-    let total16 = le16(&sec, 19) as u32;
-    let total32 = le32(&sec, 32);
-    let total = if total16 != 0 { total16 } else { total32 };
-    let root = le32(&sec, 44);
-    if bps != 512 || spc == 0 || spc > 64 || fats == 0 || spf == 0 {
-        crate::kprintln!("FS   unsupported FAT parameters bps={} spc={} fats={} spf={}", bps, spc, fats, spf);
-        return;
-    }
-    let fat_start = bpb_sec + reserved;
-    let data_start = fat_start + fats * spf;
-    let mut fs = FS.lock();
-    *fs = Fat32 {
-        mounted: true, bytes_per_sector: bps, sectors_per_cluster: spc, reserved_sectors: reserved,
-        fat_count: fats, sectors_per_fat: spf, root_cluster: if root == 0 { 2 } else { root },
-        fat_start, data_start, total_sectors: total,
-    };
-    crate::kprintln!("FS   FAT32 mounted: spc={} spf={} root={} data={}", spc, spf, fs.root_cluster, data_start);
+fn set_le16(b: &mut [u8], o: usize, v: u16) {
+    let x = v.to_le_bytes();
+    b[o] = x[0];
+    b[o + 1] = x[1];
+}
+fn set_le32(b: &mut [u8], o: usize, v: u32) {
+    let x = v.to_le_bytes();
+    b[o..o + 4].copy_from_slice(&x);
 }
 
-pub fn is_mounted() -> bool { FS.lock().mounted }
+// ---- raw block device access -------------------------------------------------
 
-fn cluster_to_sector(fs: &Fat32, cluster: u32) -> u32 {
-    fs.data_start + (cluster.saturating_sub(2)) * fs.sectors_per_cluster
-}
-
-fn read_fat(fs: &Fat32, cluster: u32) -> Result<u32, ()> {
-    let off = cluster * 4;
-    let sec = fs.fat_start + off / fs.bytes_per_sector;
-    let idx = (off % fs.bytes_per_sector) as usize;
-    let mut buf = [0u8; SECTOR_SIZE];
-    read_sector(sec, &mut buf)?;
-    Ok(le32(&buf, idx) & 0x0FFF_FFFF)
-}
-
-fn write_fat(fs: &Fat32, cluster: u32, value: u32) -> Result<(), ()> {
-    let off = cluster * 4;
-    let sec_off = off / fs.bytes_per_sector;
-    let idx = (off % fs.bytes_per_sector) as usize;
-    for f in 0..fs.fat_count {
-        let sec = fs.fat_start + f * fs.sectors_per_fat + sec_off;
-        let mut buf = [0u8; SECTOR_SIZE];
-        read_sector(sec, &mut buf)?;
-        let old = le32(&buf, idx);
-        set_le32(&mut buf, idx, (old & 0xF000_0000) | (value & 0x0FFF_FFFF));
-        write_sector(sec, &buf)?;
+fn read_bytes(off: u64, buf: &mut [u8]) -> Result<(), ()> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let pos = off + done as u64;
+        let sector = pos / SECTOR_SIZE as u64;
+        let idx = (pos % SECTOR_SIZE as u64) as usize;
+        let mut sec = [0u8; SECTOR_SIZE];
+        virtio_blk::read_sector(sector, &mut sec)?;
+        let n = core::cmp::min(SECTOR_SIZE - idx, buf.len() - done);
+        buf[done..done + n].copy_from_slice(&sec[idx..idx + n]);
+        done += n;
     }
     Ok(())
 }
 
-fn next_cluster(fs: &Fat32, cluster: u32) -> Result<Option<u32>, ()> {
-    let v = read_fat(fs, cluster)?;
-    if v >= 0x0FFF_FFF8 || v == 0 { Ok(None) } else { Ok(Some(v)) }
+fn write_bytes(off: u64, buf: &[u8]) -> Result<(), ()> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let pos = off + done as u64;
+        let sector = pos / SECTOR_SIZE as u64;
+        let idx = (pos % SECTOR_SIZE as u64) as usize;
+        let n = core::cmp::min(SECTOR_SIZE - idx, buf.len() - done);
+        let mut sec = [0u8; SECTOR_SIZE];
+        if idx != 0 || n != SECTOR_SIZE {
+            virtio_blk::read_sector(sector, &mut sec)?;
+        }
+        sec[idx..idx + n].copy_from_slice(&buf[done..done + n]);
+        virtio_blk::write_sector(sector, &sec)?;
+        done += n;
+    }
+    Ok(())
 }
 
-fn alloc_cluster(fs: &Fat32) -> Result<u32, ()> {
-    let total_data_secs = fs.total_sectors.saturating_sub(fs.data_start);
-    let max_clusters = total_data_secs / fs.sectors_per_cluster + 2;
-    for c in 2..max_clusters {
-        let v = read_fat(fs, c)?;
-        if v == 0 {
-            write_fat(fs, c, 0x0FFF_FFFF)?;
-            // zero cluster
-            let start = cluster_to_sector(fs, c);
-            let zero = [0u8; SECTOR_SIZE];
-            for s in 0..fs.sectors_per_cluster { write_sector(start + s, &zero)?; }
-            return Ok(c);
+fn block_offset(fs: &Ext2, block: u32) -> u64 {
+    block as u64 * fs.block_size as u64
+}
+
+fn read_block(fs: &Ext2, block: u32, buf: &mut [u8; MAX_BLOCK_SIZE]) -> Result<(), ()> {
+    let bs = fs.block_size as usize;
+    read_bytes(block_offset(fs, block), &mut buf[..bs])
+}
+
+fn write_block(fs: &Ext2, block: u32, buf: &[u8; MAX_BLOCK_SIZE]) -> Result<(), ()> {
+    let bs = fs.block_size as usize;
+    write_bytes(block_offset(fs, block), &buf[..bs])
+}
+
+fn zero_block(fs: &Ext2, block: u32) -> Result<(), ()> {
+    let zero = [0u8; MAX_BLOCK_SIZE];
+    write_block(fs, block, &zero)
+}
+
+// ---- superblock / group descriptors ------------------------------------------
+
+fn write_free_counts(fs: &Ext2) -> Result<(), ()> {
+    let mut b = [0u8; 8];
+    set_le32(&mut b, 0, fs.free_blocks);
+    set_le32(&mut b, 4, fs.free_inodes);
+    write_bytes(1024 + 12, &b)
+}
+
+fn gdt_offset(fs: &Ext2, group: u32) -> u64 {
+    (fs.first_data_block as u64 + 1) * fs.block_size as u64 + group as u64 * 32
+}
+
+fn read_gd(fs: &Ext2, group: u32, gd: &mut [u8; 32]) -> Result<(), ()> {
+    if group >= fs.groups {
+        return Err(());
+    }
+    read_bytes(gdt_offset(fs, group), gd)
+}
+
+fn write_gd(fs: &Ext2, group: u32, gd: &[u8; 32]) -> Result<(), ()> {
+    if group >= fs.groups {
+        return Err(());
+    }
+    write_bytes(gdt_offset(fs, group), gd)
+}
+
+// ---- inodes ------------------------------------------------------------------
+
+fn inode_pos(fs: &Ext2, ino: u32) -> Result<u64, ()> {
+    if ino == 0 || ino > fs.inodes_count {
+        return Err(());
+    }
+    let idx = ino - 1;
+    let group = idx / fs.inodes_per_group;
+    let within = idx % fs.inodes_per_group;
+    let mut gd = [0u8; 32];
+    read_gd(fs, group, &mut gd)?;
+    let table = le32(&gd, 8);
+    Ok(block_offset(fs, table) + within as u64 * fs.inode_size as u64)
+}
+
+fn read_inode(fs: &Ext2, ino: u32, buf: &mut [u8; MAX_INODE_SIZE]) -> Result<(), ()> {
+    let pos = inode_pos(fs, ino)?;
+    let n = fs.inode_size as usize;
+    *buf = [0u8; MAX_INODE_SIZE];
+    read_bytes(pos, &mut buf[..n])
+}
+
+fn write_inode(fs: &Ext2, ino: u32, buf: &[u8; MAX_INODE_SIZE]) -> Result<(), ()> {
+    let pos = inode_pos(fs, ino)?;
+    let n = fs.inode_size as usize;
+    write_bytes(pos, &buf[..n])
+}
+
+fn ino_mode(b: &[u8]) -> u16 {
+    le16(b, INO_MODE)
+}
+fn set_ino_mode(b: &mut [u8], mode: u16) {
+    set_le16(b, INO_MODE, mode);
+}
+fn ino_is_dir(b: &[u8]) -> bool {
+    ino_mode(b) & S_IFMT == S_IFDIR
+}
+fn ino_size(b: &[u8]) -> u32 {
+    le32(b, INO_SIZE)
+}
+fn set_ino_size(b: &mut [u8], size: u32) {
+    set_le32(b, INO_SIZE, size);
+    set_le32(b, INO_SIZE_HIGH, 0);
+}
+fn ino_links(b: &[u8]) -> u16 {
+    le16(b, INO_LINKS)
+}
+fn set_ino_links(b: &mut [u8], n: u16) {
+    set_le16(b, INO_LINKS, n);
+}
+fn ino_blocks(b: &[u8]) -> u32 {
+    le32(b, INO_BLOCKS)
+}
+fn set_ino_blocks(b: &mut [u8], n: u32) {
+    set_le32(b, INO_BLOCKS, n);
+}
+fn ino_block(b: &[u8], i: usize) -> u32 {
+    le32(b, INO_BLOCK + i * 4)
+}
+fn set_ino_block(b: &mut [u8], i: usize, v: u32) {
+    set_le32(b, INO_BLOCK + i * 4, v);
+}
+
+fn indirect_per_block(fs: &Ext2) -> u32 {
+    fs.block_size / 4
+}
+
+/// Maps a logical file block to a physical one (`None` for a hole).
+fn map_block(fs: &Ext2, inode: &[u8; MAX_INODE_SIZE], logical: u32) -> Result<Option<u32>, ()> {
+    if logical < 12 {
+        let b = ino_block(inode, logical as usize);
+        return Ok(if b == 0 { None } else { Some(b) });
+    }
+    let idx = logical - 12;
+    if idx >= indirect_per_block(fs) {
+        return Err(()); // double indirect is not supported
+    }
+    let ind = ino_block(inode, 12);
+    if ind == 0 {
+        return Ok(None);
+    }
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    read_block(fs, ind, &mut buf)?;
+    let b = le32(&buf, idx as usize * 4);
+    Ok(if b == 0 { None } else { Some(b) })
+}
+
+fn set_map_block(
+    fs: &mut Ext2,
+    inode: &mut [u8; MAX_INODE_SIZE],
+    logical: u32,
+    block: u32,
+) -> Result<(), ()> {
+    if logical < 12 {
+        set_ino_block(inode, logical as usize, block);
+        return Ok(());
+    }
+    let idx = logical - 12;
+    if idx >= indirect_per_block(fs) {
+        return Err(());
+    }
+    let mut ind = ino_block(inode, 12);
+    if ind == 0 {
+        ind = alloc_block(fs)?;
+        set_ino_block(inode, 12, ind);
+    }
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    read_block(fs, ind, &mut buf)?;
+    set_le32(&mut buf, idx as usize * 4, block);
+    write_block(fs, ind, &buf)
+}
+
+// ---- allocation --------------------------------------------------------------
+
+fn alloc_block(fs: &mut Ext2) -> Result<u32, ()> {
+    for group in 0..fs.groups {
+        let mut gd = [0u8; 32];
+        read_gd(fs, group, &mut gd)?;
+        if le16(&gd, 12) == 0 {
+            continue;
+        }
+        let bitmap = le32(&gd, 0);
+        let mut map = [0u8; MAX_BLOCK_SIZE];
+        read_block(fs, bitmap, &mut map)?;
+        let group_start = fs.first_data_block + group * fs.blocks_per_group;
+        let remain = fs.blocks_count - group_start;
+        let group_blocks = core::cmp::min(fs.blocks_per_group, remain);
+        for i in 0..group_blocks {
+            let byte = (i / 8) as usize;
+            let bit = (i % 8) as u8;
+            if map[byte] & (1 << bit) == 0 {
+                map[byte] |= 1 << bit;
+                write_block(fs, bitmap, &map)?;
+                let free = le16(&gd, 12) - 1;
+                set_le16(&mut gd, 12, free);
+                write_gd(fs, group, &gd)?;
+                fs.free_blocks -= 1;
+                write_free_counts(fs)?;
+                let block = group_start + i;
+                zero_block(fs, block)?;
+                return Ok(block);
+            }
         }
     }
     Err(())
 }
 
-fn free_chain(fs: &Fat32, mut cluster: u32) -> Result<(), ()> {
-    loop {
-        if cluster < 2 || cluster >= 0x0FFF_FFF8 { break; }
-        let next = read_fat(fs, cluster)?;
-        write_fat(fs, cluster, 0)?;
-        if next >= 0x0FFF_FFF8 || next == 0 { break; }
-        cluster = next;
+fn free_block(fs: &mut Ext2, block: u32) -> Result<(), ()> {
+    if block < fs.first_data_block {
+        return Err(());
+    }
+    let rel = block - fs.first_data_block;
+    let group = rel / fs.blocks_per_group;
+    let i = rel % fs.blocks_per_group;
+    let mut gd = [0u8; 32];
+    read_gd(fs, group, &mut gd)?;
+    let bitmap = le32(&gd, 0);
+    let mut map = [0u8; MAX_BLOCK_SIZE];
+    read_block(fs, bitmap, &mut map)?;
+    let byte = (i / 8) as usize;
+    let bit = (i % 8) as u8;
+    if map[byte] & (1 << bit) != 0 {
+        map[byte] &= !(1 << bit);
+        write_block(fs, bitmap, &map)?;
+        let free = le16(&gd, 12) + 1;
+        set_le16(&mut gd, 12, free);
+        write_gd(fs, group, &gd)?;
+        fs.free_blocks += 1;
+        write_free_counts(fs)?;
     }
     Ok(())
 }
 
-fn read_cluster(fs: &Fat32, cluster: u32, buf: &mut [u8]) -> Result<usize, ()> {
-    let bytes = (fs.sectors_per_cluster * fs.bytes_per_sector) as usize;
-    if buf.len() < bytes { return Err(()); }
-    let start = cluster_to_sector(fs, cluster);
-    for s in 0..fs.sectors_per_cluster {
-        let mut sec = [0u8; SECTOR_SIZE];
-        read_sector(start + s, &mut sec)?;
-        let off = s as usize * SECTOR_SIZE;
-        buf[off..off + SECTOR_SIZE].copy_from_slice(&sec);
-    }
-    Ok(bytes)
-}
-
-fn write_cluster(fs: &Fat32, cluster: u32, buf: &[u8]) -> Result<(), ()> {
-    let bytes = (fs.sectors_per_cluster * fs.bytes_per_sector) as usize;
-    if buf.len() < bytes { return Err(()); }
-    let start = cluster_to_sector(fs, cluster);
-    for s in 0..fs.sectors_per_cluster {
-        let off = s as usize * SECTOR_SIZE;
-        let mut sec = [0u8; SECTOR_SIZE];
-        sec.copy_from_slice(&buf[off..off + SECTOR_SIZE]);
-        write_sector(start + s, &sec)?;
-    }
-    Ok(())
-}
-
-fn name_to_83(name: &str, out: &mut [u8; 11]) -> bool {
-    *out = [b' '; 11];
-    let name = name.trim();
-    if name.is_empty() || name == "." || name == ".." { return false; }
-    let mut parts = name.splitn(2, '.');
-    let base = parts.next().unwrap_or("");
-    let ext = parts.next().unwrap_or("");
-    if base.is_empty() || base.len() > 8 || ext.len() > 3 { return false; }
-    for (i, b) in base.bytes().enumerate() {
-        let c = b.to_ascii_uppercase();
-        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-') { return false; }
-        out[i] = c;
-    }
-    for (i, b) in ext.bytes().enumerate() {
-        let c = b.to_ascii_uppercase();
-        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-') { return false; }
-        out[8 + i] = c;
-    }
-    true
-}
-
-fn name83_to_str(raw: &[u8; 11], out: &mut [u8; MAX_NAME]) -> usize {
-    let mut n = 0usize;
-    for i in 0..8 {
-        let c = raw[i];
-        if c == b' ' { break; }
-        out[n] = c.to_ascii_lowercase();
-        n += 1;
-    }
-    let mut has_ext = false;
-    for i in 8..11 { if raw[i] != b' ' { has_ext = true; break; } }
-    if has_ext {
-        out[n] = b'.'; n += 1;
-        for i in 8..11 {
-            let c = raw[i];
-            if c == b' ' { break; }
-            out[n] = c.to_ascii_lowercase();
-            n += 1;
+fn alloc_inode(fs: &mut Ext2, is_dir: bool) -> Result<u32, ()> {
+    for group in 0..fs.groups {
+        let mut gd = [0u8; 32];
+        read_gd(fs, group, &mut gd)?;
+        if le16(&gd, 14) == 0 {
+            continue;
+        }
+        let group_start = group * fs.inodes_per_group;
+        let remain = fs.inodes_count - group_start;
+        let group_inodes = core::cmp::min(fs.inodes_per_group, remain);
+        let bitmap = le32(&gd, 4);
+        let mut map = [0u8; MAX_BLOCK_SIZE];
+        read_block(fs, bitmap, &mut map)?;
+        for i in 0..group_inodes {
+            let byte = (i / 8) as usize;
+            let bit = (i % 8) as u8;
+            if map[byte] & (1 << bit) == 0 {
+                map[byte] |= 1 << bit;
+                write_block(fs, bitmap, &map)?;
+                let free_inodes = le16(&gd, 14) - 1;
+                set_le16(&mut gd, 14, free_inodes);
+                if is_dir {
+                    let dirs = le16(&gd, 16) + 1;
+                    set_le16(&mut gd, 16, dirs);
+                }
+                write_gd(fs, group, &gd)?;
+                fs.free_inodes -= 1;
+                write_free_counts(fs)?;
+                let ino = group_start + i + 1;
+                let zero = [0u8; MAX_INODE_SIZE];
+                write_inode(fs, ino, &zero)?;
+                return Ok(ino);
+            }
         }
     }
-    out[n] = 0;
-    n
+    Err(())
 }
 
-fn eq_name83(raw: &[u8; 11], name: &str) -> bool {
-    let mut n83 = [b' '; 11];
-    if !name_to_83(name, &mut n83) { return false; }
-    &n83 == raw
+fn free_inode(fs: &mut Ext2, ino: u32, was_dir: bool) -> Result<(), ()> {
+    let idx = ino - 1;
+    let group = idx / fs.inodes_per_group;
+    let i = idx % fs.inodes_per_group;
+    let mut gd = [0u8; 32];
+    read_gd(fs, group, &mut gd)?;
+    let bitmap = le32(&gd, 4);
+    let mut map = [0u8; MAX_BLOCK_SIZE];
+    read_block(fs, bitmap, &mut map)?;
+    let byte = (i / 8) as usize;
+    let bit = (i % 8) as u8;
+    if map[byte] & (1 << bit) != 0 {
+        map[byte] &= !(1 << bit);
+        write_block(fs, bitmap, &map)?;
+        let free_inodes = le16(&gd, 14) + 1;
+        set_le16(&mut gd, 14, free_inodes);
+        if was_dir && le16(&gd, 16) > 0 {
+            let dirs = le16(&gd, 16) - 1;
+            set_le16(&mut gd, 16, dirs);
+        }
+        write_gd(fs, group, &gd)?;
+        fs.free_inodes += 1;
+        write_free_counts(fs)?;
+    }
+    let zero = [0u8; MAX_INODE_SIZE];
+    write_inode(fs, ino, &zero)
 }
 
-fn dir_entry_name(e: &[u8]) -> [u8; 11] {
-    let mut n = [b' '; 11];
-    n.copy_from_slice(&e[0..11]);
-    n
+/// Frees all data blocks of an inode (direct + single indirect) and clears the
+/// block pointers. Returns an error if double/triple indirect blocks are present,
+/// since this minimal implementation cannot free them.
+fn free_inode_data(fs: &mut Ext2, inode: &mut [u8; MAX_INODE_SIZE]) -> Result<(), ()> {
+    if ino_block(inode, 13) != 0 || ino_block(inode, 14) != 0 {
+        return Err(());
+    }
+    for i in 0..12 {
+        let b = ino_block(inode, i);
+        if b != 0 {
+            free_block(fs, b)?;
+            set_ino_block(inode, i, 0);
+        }
+    }
+    let ind = ino_block(inode, 12);
+    if ind != 0 {
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        read_block(fs, ind, &mut buf)?;
+        let per = indirect_per_block(fs);
+        for j in 0..per {
+            let b = le32(&buf, j as usize * 4);
+            if b != 0 {
+                free_block(fs, b)?;
+            }
+        }
+        free_block(fs, ind)?;
+        set_ino_block(inode, 12, 0);
+    }
+    set_ino_blocks(inode, 0);
+    Ok(())
 }
 
-fn make_dir_entry(name83: &[u8; 11], attr: u8, cluster: u32, size: u32) -> [u8; 32] {
-    let mut e = [0u8; 32];
-    e[0..11].copy_from_slice(name83);
-    e[11] = attr;
-    set_le16(&mut e, 20, ((cluster >> 16) & 0xFFFF) as u16);
-    set_le16(&mut e, 26, (cluster & 0xFFFF) as u16);
-    set_le32(&mut e, 28, size);
-    e
+// ---- directory entries -------------------------------------------------------
+
+fn dir_entry_size(name_len: usize) -> usize {
+    (8 + name_len + 3) & !3
 }
 
-fn split_path(path: &str, parts: &mut [[u8; MAX_NAME]; 16]) -> usize {
-    let mut n = 0;
+fn dir_name_len(fs: &Ext2, buf: &[u8], off: usize) -> usize {
+    if fs.filetype {
+        buf[off + 6] as usize
+    } else {
+        le16(buf, off + 6) as usize
+    }
+}
+
+fn dir_write_entry(
+    fs: &Ext2,
+    buf: &mut [u8; MAX_BLOCK_SIZE],
+    off: usize,
+    rec_len: usize,
+    ino: u32,
+    ftype: u8,
+    name: &str,
+) {
+    set_le32(buf, off, ino);
+    set_le16(buf, off + 4, rec_len as u16);
+    let bytes = name.as_bytes();
+    if fs.filetype {
+        buf[off + 6] = bytes.len() as u8;
+        buf[off + 7] = ftype;
+    } else {
+        set_le16(buf, off + 6, bytes.len() as u16);
+    }
+    buf[off + 8..off + 8 + bytes.len()].copy_from_slice(bytes);
+}
+
+fn dir_is_dot(name: &[u8]) -> bool {
+    name == b"." || name == b".."
+}
+
+fn file_type(mode: u16) -> u8 {
+    match mode & S_IFMT {
+        S_IFREG => FT_REG,
+        S_IFDIR => FT_DIR,
+        _ => 0,
+    }
+}
+
+fn dir_lookup(fs: &Ext2, dir_ino: u32, name: &str) -> Result<Option<u32>, ()> {
+    let mut inode = [0u8; MAX_INODE_SIZE];
+    read_inode(fs, dir_ino, &mut inode)?;
+    if !ino_is_dir(&inode) {
+        return Err(());
+    }
+    let bs = fs.block_size as usize;
+    let size = ino_size(&inode);
+    let nblocks = (size + fs.block_size - 1) / fs.block_size;
+    let target = name.as_bytes();
+    for bi in 0..nblocks {
+        let Some(block) = map_block(fs, &inode, bi)? else { continue };
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        read_block(fs, block, &mut buf)?;
+        let mut off = 0usize;
+        while off + 8 <= bs {
+            let rec = le16(&buf, off + 4) as usize;
+            if rec < 8 || off + rec > bs {
+                break;
+            }
+            let ino = le32(&buf, off);
+            if ino != 0 {
+                let nlen = dir_name_len(fs, &buf, off);
+                if nlen > rec - 8 {
+                    break;
+                }
+                if nlen == target.len() && &buf[off + 8..off + 8 + nlen] == target {
+                    return Ok(Some(ino));
+                }
+            }
+            off += rec;
+        }
+    }
+    Ok(None)
+}
+
+/// Adds an entry to a directory, reusing free space in an existing block or
+/// appending a new block when the directory is full.
+fn dir_add(
+    fs: &mut Ext2,
+    dir_ino: u32,
+    name: &str,
+    ino: u32,
+    ftype: u8,
+) -> Result<(), ()> {
+    let bs = fs.block_size as usize;
+    let need = dir_entry_size(name.len());
+    let mut dir = [0u8; MAX_INODE_SIZE];
+    read_inode(fs, dir_ino, &mut dir)?;
+    if !ino_is_dir(&dir) {
+        return Err(());
+    }
+    let size = ino_size(&dir);
+    let nblocks = (size + fs.block_size - 1) / fs.block_size;
+
+    for bi in 0..nblocks {
+        let Some(block) = map_block(fs, &dir, bi)? else { continue };
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        read_block(fs, block, &mut buf)?;
+        let mut off = 0usize;
+        while off + 8 <= bs {
+            let rec = le16(&buf, off + 4) as usize;
+            if rec < 8 || off + rec > bs {
+                break;
+            }
+            if le32(&buf, off) == 0 {
+                if rec >= need {
+                    dir_write_entry(fs, &mut buf, off, rec, ino, ftype, name);
+                    write_block(fs, block, &buf)?;
+                    return Ok(());
+                }
+            } else {
+                let nlen = dir_name_len(fs, &buf, off);
+                let used = dir_entry_size(nlen);
+                if used + need <= rec {
+                    set_le16(&mut buf, off + 4, used as u16);
+                    dir_write_entry(fs, &mut buf, off + used, rec - used, ino, ftype, name);
+                    write_block(fs, block, &buf)?;
+                    return Ok(());
+                }
+            }
+            off += rec;
+        }
+    }
+
+    // No space in existing blocks: append a fresh block.
+    let block = alloc_block(fs)?;
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    dir_write_entry(fs, &mut buf, 0, bs, ino, ftype, name);
+    write_block(fs, block, &buf)?;
+    set_map_block(fs, &mut dir, nblocks, block)?;
+    let total = nblocks + 1 + if ino_block(&dir, 12) != 0 { 1 } else { 0 };
+    set_ino_blocks(&mut dir, total * (fs.block_size / 512));
+    set_ino_size(&mut dir, size + fs.block_size);
+    write_inode(fs, dir_ino, &dir)
+}
+
+fn dir_remove(fs: &mut Ext2, dir_ino: u32, name: &str) -> Result<(), ()> {
+    let bs = fs.block_size as usize;
+    let mut dir = [0u8; MAX_INODE_SIZE];
+    read_inode(fs, dir_ino, &mut dir)?;
+    let size = ino_size(&dir);
+    let nblocks = (size + fs.block_size - 1) / fs.block_size;
+    let target = name.as_bytes();
+    for bi in 0..nblocks {
+        let Some(block) = map_block(fs, &dir, bi)? else { continue };
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        read_block(fs, block, &mut buf)?;
+        let mut off = 0usize;
+        while off + 8 <= bs {
+            let rec = le16(&buf, off + 4) as usize;
+            if rec < 8 || off + rec > bs {
+                break;
+            }
+            let ino = le32(&buf, off);
+            if ino != 0 {
+                let nlen = dir_name_len(fs, &buf, off);
+                if nlen == target.len() && &buf[off + 8..off + 8 + nlen] == target {
+                    set_le32(&mut buf, off, 0);
+                    return write_block(fs, block, &buf);
+                }
+            }
+            off += rec;
+        }
+    }
+    Err(())
+}
+
+fn dir_is_empty(fs: &Ext2, dir_ino: u32) -> Result<bool, ()> {
+    let mut inode = [0u8; MAX_INODE_SIZE];
+    read_inode(fs, dir_ino, &mut inode)?;
+    let bs = fs.block_size as usize;
+    let nblocks = (ino_size(&inode) + fs.block_size - 1) / fs.block_size;
+    for bi in 0..nblocks {
+        let Some(block) = map_block(fs, &inode, bi)? else { continue };
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        read_block(fs, block, &mut buf)?;
+        let mut off = 0usize;
+        while off + 8 <= bs {
+            let rec = le16(&buf, off + 4) as usize;
+            if rec < 8 || off + rec > bs {
+                break;
+            }
+            if le32(&buf, off) != 0 {
+                let nlen = dir_name_len(fs, &buf, off);
+                if !dir_is_dot(&buf[off + 8..off + 8 + nlen]) {
+                    return Ok(false);
+                }
+            }
+            off += rec;
+        }
+    }
+    Ok(true)
+}
+
+/// Rewrites the `..` entry of `dir_ino` to point at `parent_ino`.
+fn dir_set_dotdot(fs: &Ext2, dir_ino: u32, parent_ino: u32) -> Result<(), ()> {
+    let bs = fs.block_size as usize;
+    let mut inode = [0u8; MAX_INODE_SIZE];
+    read_inode(fs, dir_ino, &mut inode)?;
+    let nblocks = (ino_size(&inode) + fs.block_size - 1) / fs.block_size;
+    for bi in 0..nblocks {
+        let Some(block) = map_block(fs, &inode, bi)? else { continue };
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        read_block(fs, block, &mut buf)?;
+        let mut off = 0usize;
+        while off + 8 <= bs {
+            let rec = le16(&buf, off + 4) as usize;
+            if rec < 8 || off + rec > bs {
+                break;
+            }
+            let nlen = dir_name_len(fs, &buf, off);
+            if nlen == 2 && &buf[off + 8..off + 10] == b".." {
+                set_le32(&mut buf, off, parent_ino);
+                return write_block(fs, block, &buf);
+            }
+            off += rec;
+        }
+    }
+    Err(())
+}
+
+// ---- path handling -----------------------------------------------------------
+
+fn split_path(path: &str, parts: &mut [[u8; MAX_NAME]; MAX_PARTS]) -> Option<usize> {
+    let mut n = 0usize;
     for p in path.split('/') {
-        if p.is_empty() || p == "." { continue; }
-        if n >= 16 { break; }
-        let mut buf = [0u8; MAX_NAME];
-        let bytes = p.as_bytes();
-        let m = core::cmp::min(bytes.len(), MAX_NAME - 1);
-        buf[..m].copy_from_slice(&bytes[..m]);
-        parts[n] = buf;
+        if p.is_empty() || p == "." {
+            continue;
+        }
+        if p.len() >= MAX_NAME || n >= MAX_PARTS {
+            return None;
+        }
+        let mut b = [0u8; MAX_NAME];
+        b[..p.len()].copy_from_slice(p.as_bytes());
+        parts[n] = b;
         n += 1;
     }
-    n
+    Some(n)
 }
 
 fn part_str(p: &[u8; MAX_NAME]) -> &str {
@@ -287,305 +720,341 @@ fn part_str(p: &[u8; MAX_NAME]) -> &str {
     core::str::from_utf8(&p[..n]).unwrap_or("")
 }
 
-fn find_in_dir(fs: &Fat32, dir_cluster: u32, name: &str) -> Result<Option<([u8;32], u32)>, ()> {
-    let mut cl = dir_cluster;
-    loop {
-        let start = cluster_to_sector(fs, cl);
-        for s in 0..fs.sectors_per_cluster {
-            let mut sec = [0u8; SECTOR_SIZE];
-            read_sector(start + s, &mut sec)?;
-            for i in 0..(SECTOR_SIZE / 32) {
-                let off = i * 32;
-                let first = sec[off];
-                if first == 0x00 { return Ok(None); }
-                if first == 0xE5 { continue; }
-                let attr = sec[off + 11];
-                if attr == 0x0F { continue; }
-                let raw = dir_entry_name(&sec[off..off+32]);
-                if eq_name83(&raw, name) {
-                    let mut e = [0u8; 32];
-                    e.copy_from_slice(&sec[off..off+32]);
-                    return Ok(Some((e, start + s)));
-                }
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < MAX_NAME
+        && name != "."
+        && name != ".."
+        && !name.bytes().any(|b| b == b'/' || b == 0)
+}
+
+fn resolve(fs: &Ext2, path: &str) -> Result<Option<u32>, ()> {
+    let mut parts = [[0u8; MAX_NAME]; MAX_PARTS];
+    let Some(n) = split_path(path, &mut parts) else { return Ok(None) };
+    let mut dir = ROOT_INO;
+    for i in 0..n {
+        let Some(ino) = dir_lookup(fs, dir, part_str(&parts[i]))? else {
+            return Ok(None);
+        };
+        if i + 1 < n {
+            let mut inode = [0u8; MAX_INODE_SIZE];
+            read_inode(fs, ino, &mut inode)?;
+            if !ino_is_dir(&inode) {
+                return Ok(None);
             }
         }
-        match next_cluster(fs, cl)? { Some(nc) => cl = nc, None => return Ok(None) }
+        dir = ino;
     }
+    Ok(Some(dir))
 }
 
-fn resolve_parent(fs: &Fat32, path: &str) -> Result<(u32, [u8; MAX_NAME]), ()> {
-    let mut parts = [[0u8; MAX_NAME]; 16];
-    let n = split_path(path, &mut parts);
-    if n == 0 { return Err(()); }
-    let mut dir = fs.root_cluster;
-    for i in 0..n-1 {
-        let name = part_str(&parts[i]);
-        let Some((e,_)) = find_in_dir(fs, dir, name)? else { return Err(()); };
-        if e[11] & 0x10 == 0 { return Err(()); }
-        let cl = ((le16(&e,20) as u32) << 16) | le16(&e,26) as u32;
-        dir = if cl == 0 { fs.root_cluster } else { cl };
-    }
-    Ok((dir, parts[n-1]))
-}
-
-fn resolve_path(fs: &Fat32, path: &str) -> Result<Option<([u8;32], u32)>, ()> {
-    let mut parts = [[0u8; MAX_NAME]; 16];
-    let n = split_path(path, &mut parts);
+fn resolve_parent(fs: &Ext2, path: &str) -> Result<(u32, [u8; MAX_NAME]), ()> {
+    let mut parts = [[0u8; MAX_NAME]; MAX_PARTS];
+    let Some(n) = split_path(path, &mut parts) else { return Err(()) };
     if n == 0 {
-        let mut e = [0u8;32]; e[11]=0x10;
-        set_le16(&mut e,20, ((fs.root_cluster>>16)&0xFFFF) as u16);
-        set_le16(&mut e,26, (fs.root_cluster&0xFFFF) as u16);
-        return Ok(Some((e, 0)));
+        return Err(());
     }
-    let mut dir = fs.root_cluster;
-    for i in 0..n {
-        let name = part_str(&parts[i]);
-        let Some((e, sec_abs)) = find_in_dir(fs, dir, name)? else { return Ok(None); };
-        if i == n-1 { return Ok(Some((e, sec_abs))); }
-        if e[11] & 0x10 == 0 { return Ok(None); }
-        let cl = ((le16(&e,20) as u32) << 16) | le16(&e,26) as u32;
-        dir = if cl == 0 { fs.root_cluster } else { cl };
+    let mut dir = ROOT_INO;
+    for i in 0..n - 1 {
+        let Some(ino) = dir_lookup(fs, dir, part_str(&parts[i]))? else { return Err(()) };
+        let mut inode = [0u8; MAX_INODE_SIZE];
+        read_inode(fs, ino, &mut inode)?;
+        if !ino_is_dir(&inode) {
+            return Err(());
+        }
+        dir = ino;
     }
-    Ok(None)
+    Ok((dir, parts[n - 1]))
+}
+
+// ---- public API --------------------------------------------------------------
+
+pub fn init() {
+    if !virtio_blk::is_ready() {
+        crate::kprintln!("FS   no block device, ext2 not mounted");
+        return;
+    }
+    match mount() {
+        Ok(fs) => {
+            crate::kprintln!(
+                "FS   ext2 mounted: bs={} groups={} inodes={} free={}/{}",
+                fs.block_size,
+                fs.groups,
+                fs.inodes_count,
+                fs.free_blocks,
+                fs.free_inodes
+            );
+            *FS.lock() = fs;
+        }
+        Err(e) => crate::kprintln!("FS   ext2 mount failed: {}", e),
+    }
+}
+
+fn mount() -> Result<Ext2, &'static str> {
+    let mut sb = [0u8; 1024];
+    read_bytes(1024, &mut sb).map_err(|_| "cannot read superblock")?;
+    if le16(&sb, 56) != EXT2_MAGIC {
+        return Err("bad magic (not an ext2 volume)");
+    }
+    let log_bs = le32(&sb, 24);
+    if log_bs > 2 {
+        return Err("unsupported block size");
+    }
+    let block_size = 1024u32 << log_bs;
+    let first_data_block = le32(&sb, 20);
+    let blocks_count = le32(&sb, 4);
+    let inodes_count = le32(&sb, 0);
+    let blocks_per_group = le32(&sb, 32);
+    let inodes_per_group = le32(&sb, 40);
+    let rev = le32(&sb, 76);
+    let inode_size = if rev == 0 { 128 } else { le16(&sb, 88) as u32 };
+    if blocks_count <= first_data_block || blocks_per_group == 0 || inodes_per_group == 0 {
+        return Err("bad superblock geometry");
+    }
+    if inode_size < 128 || inode_size as usize > MAX_INODE_SIZE {
+        return Err("unsupported inode size");
+    }
+    let groups = (blocks_count - first_data_block + blocks_per_group - 1) / blocks_per_group;
+    let incompat = le32(&sb, 96);
+    Ok(Ext2 {
+        mounted: true,
+        block_size,
+        first_data_block,
+        blocks_per_group,
+        inodes_per_group,
+        inode_size,
+        blocks_count,
+        inodes_count,
+        groups,
+        filetype: incompat & INCOMPAT_FILETYPE != 0,
+        free_blocks: le32(&sb, 12),
+        free_inodes: le32(&sb, 16),
+    })
+}
+
+pub fn is_mounted() -> bool {
+    FS.lock().mounted
 }
 
 pub fn list_dir(path: &str, out: &mut [FsEntry; MAX_ENTRIES]) -> Result<usize, ()> {
-    crate::kprintln!("DBG list_dir: enter path='{}'", path);
     let fs = FS.lock();
-    if !fs.mounted { crate::kprintln!("DBG list_dir: not mounted"); return Err(()); }
-    crate::kprintln!("DBG list_dir: path='{}' root_cluster={}", path, fs.root_cluster);
-    let dir_cluster = if path.is_empty() || path == "/" {
-        fs.root_cluster
-    } else {
-        match resolve_path(&fs, path)? {
-            Some((e,_)) if e[11] & 0x10 != 0 => {
-                let cl = ((le16(&e,20) as u32)<<16) | le16(&e,26) as u32;
-                if cl == 0 { fs.root_cluster } else { cl }
-            }
-            _ => return Err(())
-        }
-    };
+    if !fs.mounted {
+        return Err(());
+    }
+    let Some(dir_ino) = resolve(&fs, path)? else { return Err(()) };
+    let mut inode = [0u8; MAX_INODE_SIZE];
+    read_inode(&fs, dir_ino, &mut inode)?;
+    if !ino_is_dir(&inode) {
+        return Err(());
+    }
+    let bs = fs.block_size as usize;
+    let size = ino_size(&inode);
+    let nblocks = (size + fs.block_size - 1) / fs.block_size;
     let mut count = 0usize;
-    let mut cl = dir_cluster;
-    loop {
-        let start = cluster_to_sector(&fs, cl);
-        crate::kprintln!("DBG LISTDIR_LOOP_START cl={} start={}", cl, start);
-        for s in 0..fs.sectors_per_cluster {
-            let mut sec = [0u8; SECTOR_SIZE];
-            if let Err(_) = read_sector(start + s, &mut sec) { crate::kprintln!("DBG list_dir: read err cl={} sec={}", cl, start + s); return Err(()); }
-            crate::kprintln!("DBG list_dir: sec ok cl={} sec={} first={}", cl, start + s, sec[0]);
-            for i in 0..(SECTOR_SIZE/32) {
-                let off = i*32;
-                let first = sec[off];
-                if first == 0x00 { return Ok(count); }
-                if first == 0xE5 { continue; }
-                let attr = sec[off+11];
-                if attr == 0x0F { continue; }
-                if sec[off] == b'.' { continue; }
-                if count >= MAX_ENTRIES { crate::kprintln!("DBG list_dir: max entries"); return Ok(count); }
-                crate::kprintln!("DBG list_dir: ent i={} first={} attr={:#x}", i, first, attr);
-                let mut raw = [b' ';11]; raw.copy_from_slice(&sec[off..off+11]);
-                let mut ent = FsEntry::empty();
-                name83_to_str(&raw, &mut ent.name);
-                ent.size = le32(&sec, off+28);
-                ent.is_dir = attr & 0x10 != 0;
-                ent.cluster = ((le16(&sec,off+20) as u32)<<16) | le16(&sec,off+26) as u32;
-                out[count] = ent;
-                count += 1;
+    for bi in 0..nblocks {
+        let Some(block) = map_block(&fs, &inode, bi)? else { continue };
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        read_block(&fs, block, &mut buf)?;
+        let mut off = 0usize;
+        while off + 8 <= bs {
+            let rec = le16(&buf, off + 4) as usize;
+            if rec < 8 || off + rec > bs {
+                break;
             }
+            let ino = le32(&buf, off);
+            if ino != 0 {
+                let nlen = dir_name_len(&fs, &buf, off);
+                if nlen > rec - 8 {
+                    break;
+                }
+                let name = &buf[off + 8..off + 8 + nlen];
+                if !dir_is_dot(name) && nlen < MAX_NAME {
+                    if count >= MAX_ENTRIES {
+                        return Ok(count);
+                    }
+                    let mut child = [0u8; MAX_INODE_SIZE];
+                    read_inode(&fs, ino, &mut child)?;
+                    let mut ent = FsEntry::empty();
+                    ent.name[..nlen].copy_from_slice(name);
+                    ent.size = ino_size(&child);
+                    ent.is_dir = ino_is_dir(&child);
+                    ent.ino = ino;
+                    out[count] = ent;
+                    count += 1;
+                }
+            }
+            off += rec;
         }
-        crate::kprintln!("DBG list_dir: after sector loop cl={}", cl);
-        match next_cluster(&fs, cl) { Ok(Some(nc)) => cl = nc, Ok(None) => break, Err(_) => { crate::kprintln!("DBG list_dir: next_cluster ERR cl={}", cl); return Err(()); } }
     }
     Ok(count)
 }
 
 pub fn read_file(path: &str, out: &mut [u8]) -> Result<usize, ()> {
     let fs = FS.lock();
-    if !fs.mounted { return Err(()); }
-    let Some((e,_)) = resolve_path(&fs, path)? else { return Err(()); };
-    if e[11] & 0x10 != 0 { return Err(()); }
-    let size = le32(&e,28) as usize;
-    let mut cl = ((le16(&e,20) as u32)<<16) | le16(&e,26) as u32;
+    if !fs.mounted {
+        return Err(());
+    }
+    let Some(ino) = resolve(&fs, path)? else { return Err(()) };
+    let mut inode = [0u8; MAX_INODE_SIZE];
+    read_inode(&fs, ino, &mut inode)?;
+    if ino_is_dir(&inode) {
+        return Err(());
+    }
+    let bs = fs.block_size as usize;
+    let size = ino_size(&inode) as usize;
     let to_read = core::cmp::min(size, out.len());
     let mut done = 0usize;
-    if cl < 2 { return Ok(0); }
-    while done < to_read && cl >= 2 && cl < 0x0FFF_FFF8 {
-        let start = cluster_to_sector(&fs, cl);
-        for s in 0..fs.sectors_per_cluster {
-            if done >= to_read { break; }
-            let mut sec = [0u8; SECTOR_SIZE];
-            read_sector(start+s, &mut sec)?;
-            let n = core::cmp::min(SECTOR_SIZE, to_read - done);
-            out[done..done+n].copy_from_slice(&sec[..n]);
-            done += n;
+    while done < to_read {
+        let bi = (done / bs) as u32;
+        let off = done % bs;
+        let n = core::cmp::min(bs - off, to_read - done);
+        match map_block(&fs, &inode, bi)? {
+            Some(block) => {
+                let mut buf = [0u8; MAX_BLOCK_SIZE];
+                read_block(&fs, block, &mut buf)?;
+                out[done..done + n].copy_from_slice(&buf[off..off + n]);
+            }
+            None => {
+                // Sparse hole: ext2 reads as zeroes.
+                for b in &mut out[done..done + n] {
+                    *b = 0;
+                }
+            }
         }
-        match next_cluster(&fs, cl)? { Some(nc)=>cl=nc, None=>break }
+        done += n;
     }
     Ok(done)
 }
 
-fn find_free_dir_slot(fs: &Fat32, dir_cluster: u32) -> Result<(u32, u32, usize), ()> {
-    let mut cl = dir_cluster;
-    loop {
-        let start = cluster_to_sector(fs, cl);
-        for s in 0..fs.sectors_per_cluster {
-            let mut sec = [0u8; SECTOR_SIZE];
-            read_sector(start+s, &mut sec)?;
-            for i in 0..(SECTOR_SIZE/32) {
-                let first = sec[i*32];
-                if first == 0x00 || first == 0xE5 { return Ok((cl, s, i)); }
-            }
-        }
-        match next_cluster(fs, cl)? {
-            Some(nc) => cl = nc,
-            None => {
-                let new_cl = alloc_cluster(fs)?;
-                write_fat(fs, cl, new_cl)?;
-                return Ok((new_cl, 0, 0));
-            }
-        }
-    }
-}
-
 pub fn write_file(path: &str, data: &[u8]) -> Result<(), ()> {
-    let fs = FS.lock();
-    if !fs.mounted { return Err(()); }
-    let (dir, leaf) = resolve_parent(&fs, path)?;
-    let leaf_name = part_str(&leaf);
-    let mut name83 = [b' ';11];
-    if !name_to_83(leaf_name, &mut name83) { return Err(()); }
-
-    if let Some((e, sec_abs)) = find_in_dir(&fs, dir, leaf_name)? {
-        if e[11] & 0x10 != 0 { return Err(()); }
-        let old_cl = ((le16(&e,20) as u32)<<16) | le16(&e,26) as u32;
-        if old_cl >= 2 { free_chain(&fs, old_cl)?; }
-        let mut sec = [0u8; SECTOR_SIZE];
-        read_sector(sec_abs, &mut sec)?;
-        for i in 0..(SECTOR_SIZE/32) {
-            let off=i*32;
-            if sec[off]==0 { break; }
-            if sec[off]==0xE5 { continue; }
-            if sec[off+11]==0x0F { continue; }
-            let raw = dir_entry_name(&sec[off..off+32]);
-            if eq_name83(&raw, leaf_name) { sec[off]=0xE5; write_sector(sec_abs,&sec)?; break; }
-        }
+    if data.len() > MAX_FILE_SIZE {
+        return Err(());
+    }
+    let mut fs = FS.lock();
+    if !fs.mounted {
+        return Err(());
+    }
+    let (parent, leaf) = resolve_parent(&fs, path)?;
+    let name = part_str(&leaf);
+    if !valid_name(name) {
+        return Err(());
+    }
+    let mut parent_inode = [0u8; MAX_INODE_SIZE];
+    read_inode(&fs, parent, &mut parent_inode)?;
+    if !ino_is_dir(&parent_inode) {
+        return Err(());
     }
 
-    let mut first_cl = 0u32;
-    let mut prev_cl = 0u32;
+    let existing = dir_lookup(&fs, parent, name)?;
+    let ino = match existing {
+        Some(ino) => {
+            let mut check = [0u8; MAX_INODE_SIZE];
+            read_inode(&fs, ino, &mut check)?;
+            if ino_is_dir(&check) {
+                return Err(());
+            }
+            ino
+        }
+        None => alloc_inode(&mut fs, false)?,
+    };
+
+    let mut inode = [0u8; MAX_INODE_SIZE];
+    read_inode(&fs, ino, &mut inode)?;
+    free_inode_data(&mut fs, &mut inode)?;
+
+    let bs = fs.block_size as usize;
+    let nblocks = (data.len() + bs - 1) / bs;
     let mut written = 0usize;
-    let cluster_bytes = (fs.sectors_per_cluster * fs.bytes_per_sector) as usize;
-    if !data.is_empty() {
-        let mut remaining = data.len();
-        loop {
-            let cl = alloc_cluster(&fs)?;
-            if first_cl == 0 { first_cl = cl; }
-            if prev_cl >= 2 { write_fat(&fs, prev_cl, cl)?; }
-            write_fat(&fs, cl, 0x0FFF_FFFF)?;
-            let mut cbuf = [0u8; 4096];
-            let cb = core::cmp::min(cluster_bytes, cbuf.len());
-            let take = core::cmp::min(cb, data.len().saturating_sub(written));
-            if take > 0 { cbuf[..take].copy_from_slice(&data[written..written+take]); }
-            write_cluster(&fs, cl, &cbuf[..cb])?;
-            written += take;
-            prev_cl = cl;
-            if remaining <= take { break; }
-            remaining -= take;
-            if written >= data.len() { break; }
-        }
+    for bi in 0..nblocks as u32 {
+        let block = alloc_block(&mut fs)?;
+        let mut buf = [0u8; MAX_BLOCK_SIZE];
+        let n = core::cmp::min(bs, data.len() - written);
+        buf[..n].copy_from_slice(&data[written..written + n]);
+        write_block(&fs, block, &buf)?;
+        set_map_block(&mut fs, &mut inode, bi, block)?;
+        written += n;
     }
 
-    let (cl, s, i) = find_free_dir_slot(&fs, dir)?;
-    let start = cluster_to_sector(&fs, cl);
-    let mut sec = [0u8; SECTOR_SIZE];
-    read_sector(start+s, &mut sec)?;
-    let e = make_dir_entry(&name83, 0x20, first_cl, data.len() as u32);
-    let off = i*32;
-    sec[off..off+32].copy_from_slice(&e);
-    write_sector(start+s, &sec)?;
+    let total = nblocks + if ino_block(&inode, 12) != 0 { 1 } else { 0 };
+    set_ino_size(&mut inode, data.len() as u32);
+    set_ino_blocks(&mut inode, total as u32 * (fs.block_size / 512));
+    if existing.is_none() {
+        set_ino_mode(&mut inode, S_IFREG | PERM_FILE);
+        set_ino_links(&mut inode, 1);
+    }
+    write_inode(&fs, ino, &inode)?;
+
+    if existing.is_none() {
+        dir_add(&mut fs, parent, name, ino, FT_REG)?;
+    }
     Ok(())
 }
 
 pub fn mkdir(path: &str) -> Result<(), ()> {
-    let fs = FS.lock();
-    if !fs.mounted { return Err(()); }
-    let (dir, leaf) = resolve_parent(&fs, path)?;
-    let leaf_name = part_str(&leaf);
-    if find_in_dir(&fs, dir, leaf_name)?.is_some() { return Err(()); }
-    let mut name83 = [b' ';11];
-    if !name_to_83(leaf_name, &mut name83) { return Err(()); }
-    let new_cl = alloc_cluster(&fs)?;
-    let cluster_bytes = (fs.sectors_per_cluster * fs.bytes_per_sector) as usize;
-    let mut cbuf = [0u8; 4096];
-    let cb = core::cmp::min(cluster_bytes, cbuf.len());
-    let mut dotn=[b' ';11]; dotn[0]=b'.';
-    let mut dotdotn=[b' ';11]; dotdotn[0]=b'.'; dotdotn[1]=b'.';
-    let dot = make_dir_entry(&dotn, 0x10, new_cl, 0);
-    let parent_cl = if dir == fs.root_cluster { 0 } else { dir };
-    let dotdot = make_dir_entry(&dotdotn, 0x10, parent_cl, 0);
-    cbuf[0..32].copy_from_slice(&dot);
-    cbuf[32..64].copy_from_slice(&dotdot);
-    write_cluster(&fs, new_cl, &cbuf[..cb])?;
+    let mut fs = FS.lock();
+    if !fs.mounted {
+        return Err(());
+    }
+    let (parent, leaf) = resolve_parent(&fs, path)?;
+    let name = part_str(&leaf);
+    if !valid_name(name) {
+        return Err(());
+    }
+    let mut parent_inode = [0u8; MAX_INODE_SIZE];
+    read_inode(&fs, parent, &mut parent_inode)?;
+    if !ino_is_dir(&parent_inode) || dir_lookup(&fs, parent, name)?.is_some() {
+        return Err(());
+    }
 
-    let (dcl, s, i) = find_free_dir_slot(&fs, dir)?;
-    let start = cluster_to_sector(&fs, dcl);
-    let mut sec = [0u8; SECTOR_SIZE];
-    read_sector(start+s, &mut sec)?;
-    let e = make_dir_entry(&name83, 0x10, new_cl, 0);
-    sec[i*32..i*32+32].copy_from_slice(&e);
-    write_sector(start+s, &sec)?;
-    Ok(())
+    let ino = alloc_inode(&mut fs, true)?;
+    let block = alloc_block(&mut fs)?;
+    let bs = fs.block_size as usize;
+    let mut buf = [0u8; MAX_BLOCK_SIZE];
+    dir_write_entry(&fs, &mut buf, 0, 12, ino, FT_DIR, ".");
+    dir_write_entry(&fs, &mut buf, 12, bs - 12, parent, FT_DIR, "..");
+    write_block(&fs, block, &buf)?;
+
+    let mut inode = [0u8; MAX_INODE_SIZE];
+    set_ino_mode(&mut inode, S_IFDIR | PERM_DIR);
+    set_ino_links(&mut inode, 2);
+    set_ino_size(&mut inode, bs as u32);
+    set_ino_blocks(&mut inode, fs.block_size / 512);
+    set_ino_block(&mut inode, 0, block);
+    write_inode(&fs, ino, &inode)?;
+
+    dir_add(&mut fs, parent, name, ino, FT_DIR)?;
+    read_inode(&fs, parent, &mut parent_inode)?;
+    let links = ino_links(&parent_inode);
+    set_ino_links(&mut parent_inode, links + 1);
+    write_inode(&fs, parent, &parent_inode)
 }
 
 pub fn unlink(path: &str) -> Result<(), ()> {
-    let fs = FS.lock();
-    if !fs.mounted { crate::kprintln!("DBG unlink: not mounted"); return Err(()); }
-    let (dir, leaf) = match resolve_parent(&fs, path) { Ok(v) => v, Err(_) => { crate::kprintln!("DBG unlink: resolve_parent err"); return Err(()); } };
-    let leaf_name = part_str(&leaf);
-    let (e, sec_abs) = match find_in_dir(&fs, dir, leaf_name) {
-        Ok(Some(v)) => v,
-        Ok(None) => { crate::kprintln!("DBG unlink: not found '{}'", leaf_name); return Err(()); }
-        Err(_) => { crate::kprintln!("DBG unlink: find_in_dir err"); return Err(()); }
-    };
-    crate::kprintln!("DBG unlink: found '{}' sec_abs={} attr={:#x}", leaf_name, sec_abs, e[11]);
-    if e[11] & 0x10 != 0 {
-        let cl = ((le16(&e,20) as u32)<<16) | le16(&e,26) as u32;
-        let start_cl = if cl==0 { fs.root_cluster } else { cl };
-        let mut c = start_cl;
-        loop {
-            let st = cluster_to_sector(&fs, c);
-            for s in 0..fs.sectors_per_cluster {
-                let mut sec=[0u8;SECTOR_SIZE];
-                read_sector(st+s,&mut sec)?;
-                for i in 0..(SECTOR_SIZE/32) {
-                    let off=i*32; let first=sec[off];
-                    if first==0 { break; }
-                    if first==0xE5 { continue; }
-                    if sec[off+11]==0x0F { continue; }
-                    if sec[off]==b'.' { continue; }
-                    return Err(());
-                }
-            }
-            match next_cluster(&fs, c)? { Some(nc)=>c=nc, None=>break }
-        }
-        if cl >= 2 { free_chain(&fs, cl)?; }
-    } else {
-        let cl = ((le16(&e,20) as u32)<<16) | le16(&e,26) as u32;
-        if cl >= 2 { free_chain(&fs, cl)?; }
+    let mut fs = FS.lock();
+    if !fs.mounted {
+        return Err(());
     }
-    let mut sec=[0u8;SECTOR_SIZE];
-    if read_sector(sec_abs, &mut sec).is_err() { crate::kprintln!("DBG unlink: re-read sec_abs err"); return Err(()); }
-    for i in 0..(SECTOR_SIZE/32) {
-        let off=i*32;
-        if sec[off]==0 { break; }
-        if sec[off]==0xE5 { continue; }
-        if sec[off+11]==0x0F { continue; }
-        let raw=dir_entry_name(&sec[off..off+32]);
-        if eq_name83(&raw, leaf_name) {
-            sec[off]=0xE5;
-            if write_sector(sec_abs,&sec).is_err() { crate::kprintln!("DBG unlink: write_sector err sec_abs={}", sec_abs); return Err(()); }
-            break;
+    let (parent, leaf) = resolve_parent(&fs, path)?;
+    let name = part_str(&leaf);
+    if !valid_name(name) {
+        return Err(());
+    }
+    let Some(ino) = dir_lookup(&fs, parent, name)? else { return Err(()) };
+    let mut inode = [0u8; MAX_INODE_SIZE];
+    read_inode(&fs, ino, &mut inode)?;
+    let is_dir = ino_is_dir(&inode);
+    if is_dir && !dir_is_empty(&fs, ino)? {
+        return Err(());
+    }
+    free_inode_data(&mut fs, &mut inode)?;
+    free_inode(&mut fs, ino, is_dir)?;
+    dir_remove(&mut fs, parent, name)?;
+    if is_dir {
+        read_inode(&fs, parent, &mut inode)?;
+        let links = ino_links(&inode);
+        if links > 1 {
+            set_ino_links(&mut inode, links - 1);
+            write_inode(&fs, parent, &inode)?;
         }
     }
     Ok(())
@@ -593,23 +1062,74 @@ pub fn unlink(path: &str) -> Result<(), ()> {
 
 pub fn stat(path: &str) -> Result<FsEntry, ()> {
     let fs = FS.lock();
-    if !fs.mounted { return Err(()); }
-    if path.is_empty() || path=="/" {
-        let mut e=FsEntry::empty(); e.name[0]=b'/'; e.is_dir=true; e.cluster=fs.root_cluster; return Ok(e);
+    if !fs.mounted {
+        return Err(());
     }
-    let Some((e,_s)) = resolve_path(&fs, path)? else { return Err(()); };
-    let mut out=FsEntry::empty();
-    let mut raw=[b' ';11]; raw.copy_from_slice(&e[0..11]);
-    name83_to_str(&raw, &mut out.name);
-    out.size=le32(&e,28);
-    out.is_dir=e[11]&0x10!=0;
-    out.cluster=((le16(&e,20) as u32)<<16)|le16(&e,26) as u32;
-    Ok(out)
+    if path.is_empty() || path == "/" {
+        let mut e = FsEntry::empty();
+        e.name[0] = b'/';
+        e.is_dir = true;
+        e.ino = ROOT_INO;
+        return Ok(e);
+    }
+    let Some(ino) = resolve(&fs, path)? else { return Err(()) };
+    let mut inode = [0u8; MAX_INODE_SIZE];
+    read_inode(&fs, ino, &mut inode)?;
+
+    let mut parts = [[0u8; MAX_NAME]; MAX_PARTS];
+    let Some(n) = split_path(path, &mut parts) else { return Err(()) };
+    if n == 0 {
+        return Err(());
+    }
+    let mut e = FsEntry::empty();
+    let name = &parts[n - 1];
+    let nlen = name.iter().position(|&c| c == 0).unwrap_or(MAX_NAME);
+    e.name[..nlen].copy_from_slice(&name[..nlen]);
+    e.size = ino_size(&inode);
+    e.is_dir = ino_is_dir(&inode);
+    e.ino = ino;
+    Ok(e)
 }
 
 pub fn rename(old: &str, new: &str) -> Result<(), ()> {
-    let mut data = [0u8; MAX_FILE_SIZE];
-    let n = read_file(old, &mut data)?;
-    write_file(new, &data[..n])?;
-    unlink(old)
+    let mut fs = FS.lock();
+    if !fs.mounted {
+        return Err(());
+    }
+    let (old_parent, old_leaf) = resolve_parent(&fs, old)?;
+    let old_name = part_str(&old_leaf);
+    let (new_parent, new_leaf) = resolve_parent(&fs, new)?;
+    let new_name = part_str(&new_leaf);
+    if !valid_name(old_name) || !valid_name(new_name) {
+        return Err(());
+    }
+    let Some(ino) = dir_lookup(&fs, old_parent, old_name)? else { return Err(()) };
+    if dir_lookup(&fs, new_parent, new_name)?.is_some() {
+        return Err(());
+    }
+    let mut inode = [0u8; MAX_INODE_SIZE];
+    read_inode(&fs, ino, &mut inode)?;
+    let is_dir = ino_is_dir(&inode);
+    let ftype = file_type(ino_mode(&inode));
+
+    dir_remove(&mut fs, old_parent, old_name)?;
+    dir_add(&mut fs, new_parent, new_name, ino, ftype)?;
+
+    if is_dir {
+        if old_parent != new_parent {
+            dir_set_dotdot(&fs, ino, new_parent)?;
+            let mut p = [0u8; MAX_INODE_SIZE];
+            read_inode(&fs, old_parent, &mut p)?;
+            if ino_links(&p) > 1 {
+                let links = ino_links(&p) - 1;
+                set_ino_links(&mut p, links);
+                write_inode(&fs, old_parent, &p)?;
+            }
+            read_inode(&fs, new_parent, &mut p)?;
+            let links = ino_links(&p) + 1;
+            set_ino_links(&mut p, links);
+            write_inode(&fs, new_parent, &p)?;
+        }
+    }
+    Ok(())
 }

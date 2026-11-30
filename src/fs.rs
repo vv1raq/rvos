@@ -63,6 +63,15 @@ impl FsEntry {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct FsStats {
+    pub block_size: u32,
+    pub blocks: u32,
+    pub free_blocks: u32,
+    pub inodes: u32,
+    pub free_inodes: u32,
+}
+
 struct Ext2 {
     mounted: bool,
     block_size: u32,
@@ -834,6 +843,20 @@ fn mount() -> Result<Ext2, &'static str> {
 
 pub fn is_mounted() -> bool {
     FS.lock().mounted
+}
+
+pub fn stats() -> Result<FsStats, ()> {
+    let fs = FS.lock();
+    if !fs.mounted {
+        return Err(());
+    }
+    Ok(FsStats {
+        block_size: fs.block_size,
+        blocks: fs.blocks_count,
+        free_blocks: fs.free_blocks,
+        inodes: fs.inodes_count,
+        free_inodes: fs.free_inodes,
+    })
 }
 
 pub fn list_dir(path: &str, out: &mut [FsEntry; MAX_ENTRIES]) -> Result<usize, ()> {

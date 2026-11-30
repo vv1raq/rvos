@@ -53,6 +53,7 @@ const SYS_FS_MKDIR: u64 = 32;
 const SYS_FS_UNLINK: u64 = 33;
 const SYS_FS_STAT: u64 = 34;
 const SYS_FS_RENAME: u64 = 36;
+const SYS_FS_STATS: u64 = 42;
 const SYS_SPAWN: u64 = 37;
 const SYS_WAIT: u64 = 38;
 const SYS_MEM_STATS: u64 = 39;
@@ -418,6 +419,22 @@ pub fn fs_stat(path: &str) -> Option<FsEntry> {
 
 pub fn fs_rename(old: &str, new: &str) -> bool {
     svc(SYS_FS_RENAME, old.as_ptr() as u64, old.len() as u64, new.as_ptr() as u64, new.len() as u64, 0)[0] == 0
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FsStats {
+    pub block_size: u32,
+    pub blocks: u32,
+    pub free_blocks: u32,
+    pub inodes: u32,
+    pub free_inodes: u32,
+}
+
+pub fn fs_stats() -> Option<FsStats> {
+    let mut st = FsStats { block_size: 0, blocks: 0, free_blocks: 0, inodes: 0, free_inodes: 0 };
+    let r = svc(SYS_FS_STATS, &mut st as *mut _ as u64, 0, 0, 0, 0);
+    if r[0] == u64::MAX { None } else { Some(st) }
 }
 
 pub fn putc(b: u8) {

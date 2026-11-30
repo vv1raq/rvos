@@ -211,7 +211,7 @@ ELF ядра — `target/aarch64-unknown-none-softfloat/release/mk` (крейт 
 
 ### Файловая система (ext2)
 
-`src/fs.rs` — небольшая реализация ext2 (rev 1) поверх polled-драйвера virtio-blk. При загрузке монтируется первое блочное устройство; `make build` создаёт `ext2.img` на 64 MiB через `mkfs.ext2`, если образа нет. Шелл работает с томом командами `ls`, `cat`, `write`/`append`, `touch`, `mkdir`, `rm`, `cp`, `mv`, `stat`.
+`src/fs.rs` — небольшая реализация ext2 (rev 1) поверх polled-драйвера virtio-blk. При загрузке монтируется первое блочное устройство; `make build` создаёт `ext2.img` на 64 MiB через `mkfs.ext2`, если образа нет. Шелл работает с томом командами `ls`, `cat`, `write`/`append`, `touch`, `mkdir`, `rmdir`, `rm`, `cp`, `mv`, `stat`, `tree`, `df`.
 
 - Формат: блоки 1–4 КиБ, классические group descriptors, прямые и single-indirect блоки, записи каталога с `filetype`, 32-битные размеры файлов.
 - Операции: поиск по пути, чтение, создание/truncate, `mkdir` (с `.` и `..`), `unlink` файлов и пустых каталогов, `rename` внутри и между каталогами (у перенесённого каталога обновляется `..`).

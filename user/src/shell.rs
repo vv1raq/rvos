@@ -90,11 +90,14 @@ fn print_help() {
     shout!("  write <file> <text>   - create/overwrite file with text");
     shout!("  append <file> <text>  - append text to file");
     shout!("  mkdir <path>          - create directory");
+    shout!("  rmdir <path>          - remove empty directory");
     shout!("  touch <file>          - create empty file");
     shout!("  rm <path>             - remove file or empty directory");
     shout!("  cp <src> <dst>        - copy file");
     shout!("  mv <src> <dst>        - move/rename file");
     shout!("  stat <path>           - show file info");
+    shout!("  tree [path]           - list directories recursively");
+    shout!("  df                    - ext2 volume usage");
     shout!("  echo <text>           - print text");
     shout!("  clear                 - clear screen (ANSI)");
     shout!("  exit                  - exit shell");
@@ -184,6 +187,21 @@ fn cmd_rm(sh: &Shell, arg: &str) {
     if sys::fs_unlink(path) { shout!("ok"); } else { shout!("rm: failed '{}'", path); }
 }
 
+fn cmd_rmdir(sh: &Shell, arg: &str) {
+    if arg.is_empty() { shout!("usage: rmdir <path>"); return; }
+    let mut pbuf = [0u8; MAX_PATH];
+    let plen = sh.resolve(arg, &mut pbuf);
+    let path = path_str(&pbuf, plen);
+    match sys::fs_stat(path) {
+        None => shout!("rmdir: no such path '{}'", path),
+        Some(e) if e.is_dir == 0 => shout!("rmdir: not a directory '{}'", path),
+        Some(_) => {
+            if sys::fs_unlink(path) { shout!("ok"); }
+            else { shout!("rmdir: failed (directory not empty?)"); }
+        }
+    }
+}
+
 fn cmd_cp(sh: &Shell, arg: &str) {
     let mut it = arg.split_whitespace();
     let (Some(src), Some(dst)) = (it.next(), it.next()) else { shout!("usage: cp <src> <dst>"); return; };
@@ -206,12 +224,82 @@ fn cmd_stat(sh: &Shell, arg: &str) {
     if arg.is_empty() { shout!("usage: stat <path>"); return; }
     let mut pbuf=[0u8;MAX_PATH]; let plen=sh.resolve(arg,&mut pbuf); let path=path_str(&pbuf,plen);
     let Some(e)=sys::fs_stat(path) else { shout!("stat: not found '{}'", path); return; };
-    let n=e.name.iter().position(|&c|c==0).unwrap_or(12);
+    let n=e.name.iter().position(|&c|c==0).unwrap_or(32);
     let name=core::str::from_utf8(&e.name[..n]).unwrap_or("?");
     shout!("name: {}", name);
     shout!("type: {}", if e.is_dir!=0 { "dir" } else { "file" });
     shout!("size: {}", e.size);
 }
+const MAX_TREE_DEPTH: usize = 6;
+
+fn entry_name(e: &FsEntry) -> &str {
+    let n = e.name.iter().position(|&c| c == 0).unwrap_or(32);
+    core::str::from_utf8(&e.name[..n]).unwrap_or("?")
+}
+
+fn cmd_df() {
+    let Some(st) = sys::fs_stats() else {
+        shout!("df: ext2 volume is not mounted");
+        return;
+    };
+    let bsize = st.block_size as u64;
+    let total_kb = st.blocks as u64 * bsize / 1024;
+    let free_kb = st.free_blocks as u64 * bsize / 1024;
+    let used_kb = total_kb.saturating_sub(free_kb);
+    let pct = if st.blocks == 0 { 0 } else { (st.blocks - st.free_blocks) as u64 * 100 / st.blocks as u64 };
+    shout!("Filesystem      1K-blocks      Used     Avail  Use%");
+    shout!("ext2          {:>12} {:>9} {:>9} {:>3}%", total_kb, used_kb, free_kb, pct);
+    shout!("Inodes: {} used, {} free; block size: {} bytes",
+           st.inodes - st.free_inodes, st.free_inodes, st.block_size);
+}
+
+fn tree_walk(path: &str, depth: usize) {
+    if depth > MAX_TREE_DEPTH {
+        for _ in 0..depth { sys::write_console(b"  "); }
+        shout!("...");
+        return;
+    }
+    let mut entries = [FsEntry { name: [0; 32], size: 0, is_dir: 0 }; MAX_ENTRIES];
+    let Some(n) = sys::fs_list(path, &mut entries) else { return; };
+    for i in 0..n {
+        let e = entries[i];
+        for _ in 0..depth { sys::write_console(b"  "); }
+        let name = entry_name(&e);
+        if e.is_dir != 0 {
+            shout!("{}/", name);
+            if path.len() + 1 + name.len() < MAX_PATH {
+                let mut cbuf = [0u8; MAX_PATH];
+                let mut len = path.len();
+                cbuf[..len].copy_from_slice(path.as_bytes());
+                if len == 0 || cbuf[len - 1] != b'/' {
+                    cbuf[len] = b'/';
+                    len += 1;
+                }
+                cbuf[len..len + name.len()].copy_from_slice(name.as_bytes());
+                len += name.len();
+                cbuf[len] = 0;
+                tree_walk(path_str(&cbuf, len), depth + 1);
+            }
+        } else {
+            shout!("{}  {} bytes", name, e.size);
+        }
+    }
+}
+
+fn cmd_tree(sh: &Shell, arg: &str) {
+    let target = if arg.is_empty() { "." } else { arg };
+    let mut pbuf = [0u8; MAX_PATH];
+    let plen = sh.resolve(target, &mut pbuf);
+    let path = path_str(&pbuf, plen);
+    match sys::fs_stat(path) {
+        None => { shout!("tree: no such path '{}'", path); return; }
+        Some(e) if e.is_dir == 0 => { shout!("tree: not a directory '{}'", path); return; }
+        Some(_) => {}
+    }
+    shout!("{}", path);
+    tree_walk(path, 1);
+}
+
 fn cmd_fastfetch(sh: &Shell) {
     // Логотип v1ra
     shout!("               _           ");
@@ -230,6 +318,11 @@ fn cmd_fastfetch(sh: &Shell) {
     let mut entries = [FsEntry { name: [0;32], size: 0, is_dir: 0 }; MAX_ENTRIES];
     if let Some(n) = sys::fs_list("/", &mut entries) {
         shout!("  Root:    {} entries", n);
+    }
+    if let Some(st) = sys::fs_stats() {
+        let free_kb = st.free_blocks as u64 * st.block_size as u64 / 1024;
+        let total_kb = st.blocks as u64 * st.block_size as u64 / 1024;
+        shout!("  Disk:    {} of {} KiB free", free_kb, total_kb);
     }
 
     shout!("  Colors:  \x1b[41m  \x1b[42m  \x1b[43m  \x1b[44m  \x1b[45m  \x1b[46m  \x1b[47m  \x1b[0m");
@@ -274,11 +367,14 @@ pub fn run() -> ! {
             "write" => cmd_write(&sh, arg, false),
             "append" => cmd_write(&sh, arg, true),
             "mkdir" => cmd_mkdir(&sh, arg),
+            "rmdir" => cmd_rmdir(&sh, arg),
             "touch" => cmd_touch(&sh, arg),
             "rm" => cmd_rm(&sh, arg),
             "cp" => cmd_cp(&sh, arg),
             "mv" => cmd_mv(&sh, arg),
             "stat" => cmd_stat(&sh, arg),
+            "tree" => cmd_tree(&sh, arg),
+            "df" => cmd_df(),
             "echo" => shout!("{}", arg),
             "clear" => sys::write_console(b"\x1b[2J\x1b[H"),
             "exit" => sys::exit(0),

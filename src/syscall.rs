@@ -65,6 +65,7 @@ pub const SYS_FS_MKDIR: u64 = 32; // (path_ptr, path_len) -> 0 | err
 pub const SYS_FS_UNLINK: u64 = 33; // (path_ptr, path_len) -> 0 | err
 pub const SYS_FS_STAT: u64 = 34; // (path_ptr, path_len, out_ptr) -> 0 | err
 pub const SYS_FS_RENAME: u64 = 36; // (old_ptr, old_len, new_ptr, new_len) -> 0 | err
+pub const SYS_FS_STATS: u64 = 42; // (out_ptr) -> 0 | err; 5 x u32: block_size, blocks, free_blocks, inodes, free_inodes
 
 /// Окно для отображения разделяемой памяти в пользовательском адресном пространстве.
 pub const SHM_BASE: usize = USER_BASE + 0x10_0000;
@@ -702,6 +703,23 @@ fn sys_fs_stat(tf: &mut TrapFrame) -> u64 {
     0
 }
 
+fn sys_fs_stats(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let out_ptr = tf.x[0] as usize;
+    if !user_ptr_ok(out_ptr) { return ERR; }
+    let Some((root, asid)) = proc::root_of(pid) else { return ERR };
+    let asp = AddressSpace { root, asid };
+    let st = match fs::stats() { Ok(s) => s, Err(_) => return ERR };
+    let mut buf = [0u8; 20];
+    buf[0..4].copy_from_slice(&st.block_size.to_le_bytes());
+    buf[4..8].copy_from_slice(&st.blocks.to_le_bytes());
+    buf[8..12].copy_from_slice(&st.free_blocks.to_le_bytes());
+    buf[12..16].copy_from_slice(&st.inodes.to_le_bytes());
+    buf[16..20].copy_from_slice(&st.free_inodes.to_le_bytes());
+    if !asp.copy_to_user(out_ptr, &buf) { return ERR; }
+    0
+}
+
 fn sys_fs_rename(tf: &mut TrapFrame) -> u64 {
     let pid = sched::current_pid();
     let mut old_buf = [0u8; 128];
@@ -775,6 +793,7 @@ fn dispatch(tf: &mut TrapFrame) -> u64 {
         SYS_FS_UNLINK => sys_fs_unlink(tf),
         SYS_FS_STAT => sys_fs_stat(tf),
         SYS_FS_RENAME => sys_fs_rename(tf),
+        SYS_FS_STATS => sys_fs_stats(tf),
         _ => ERR,
     }
 }

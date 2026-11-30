@@ -212,7 +212,7 @@ The kernel finds the ramdisk through `/chosen` (`linux,initrd-start` and `linux,
 
 ### Filesystem (ext2)
 
-`src/fs.rs` is a small ext2 (rev 1) implementation on top of the polled virtio-blk driver. It mounts the first block device at boot; `make build` creates a 64 MiB `ext2.img` with `mkfs.ext2` when the image is missing. The shell exposes `ls`, `cat`, `write`/`append`, `touch`, `mkdir`, `rm`, `cp`, `mv` and `stat` on that volume.
+`src/fs.rs` is a small ext2 (rev 1) implementation on top of the polled virtio-blk driver. It mounts the first block device at boot; `make build` creates a 64 MiB `ext2.img` with `mkfs.ext2` when the image is missing. The shell exposes `ls`, `cat`, `write`/`append`, `touch`, `mkdir`, `rmdir`, `rm`, `cp`, `mv`, `stat`, `tree` and `df` on that volume.
 
 - Layout: 1–4 KiB blocks, classic group descriptors, direct and single-indirect blocks, `filetype` directory entries, 32-bit file sizes.
 - Operations: path lookup, read, create/truncate, `mkdir` (with `.` and `..`), `unlink` of files and empty directories, `rename` within and across directories (a moved directory gets its `..` updated).

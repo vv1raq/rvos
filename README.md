@@ -30,6 +30,7 @@ vv1raos does not depend on Android or Linux. It is a `#![no_std]`, `#![no_main]`
 - SMP: up to 4 cores started via PSCI `CPU_ON`, per-CPU state, IPIs, a priority scheduler with preemption
 - cpio `initramfs`; the kernel hands off to `init` (PID 1) in EL0, which starts services, tests and the shell
 - ext2 over a polled virtio-blk driver (v1/v2): mount plus `ls`, read, write/create/truncate, `mkdir`, `rm`, `stat`, `rename` on the block volume
+- Graphical console: `ramfb` framebuffer (1024×768, 8×16 font) plus a virtio keyboard, so `make run-gui` opens a QEMU window with working input and output
 - Platform device model driven by the DTB, with drivers registered through `.init_array` (see [Platform driver model](#platform-driver-model))
 - SM6375 drivers: GCC clocks, SPMI, PMIC, GENI UART, TLMM pinmux, Apps SMMU (SID bypass), UFS, GPT, clock-tree verification, and a PMIC vibration-motor indicator for headless boot diagnostics
 - Exception handler that dumps registers, a frame-pointer backtrace, stack words and the faulting process's page-table walk
@@ -40,7 +41,7 @@ vv1raos does not depend on Android or Linux. It is a `#![no_std]`, `#![no_main]`
   - target `aarch64-unknown-none-softfloat`
   - component `llvm-tools` (the Makefile finds `llvm-objcopy` in the Rust sysroot)
 - `make`
-- `qemu-system-aarch64` (for `run`, `run-el2`, `run-dtb`)
+- `qemu-system-aarch64` (for `run`, `run-gui`, `run-el2`, `run-dtb`); `run-gui` also needs a working display (on WSL that means WSLg)
 - `mkbootimg` (for `bootimg` and `bootimg-qemu`)
 - `e2fsprogs` (`mkfs.ext2`) for the test ext2 volume `ext2.img`
 
@@ -58,6 +59,7 @@ The Makefile puts `~/.cargo/bin` first in `PATH`, so rustup's `cargo` is used in
 | `make build`       | Build userspace (`user/`), then the kernel, then convert the ELF to a raw image `kernel.bin`          |
 | `make initramfs`   | Build `initramfs.cpio` (compiles and runs `make_initramfs.rs` on the host)                            |
 | `make run`         | Run under QEMU `virt` (GICv3, 4 CPUs, 512 MiB) at EL1                                                 |
+| `make run-gui`     | Same, plus `ramfb` and `virtio-keyboard-device`: output and input in a QEMU window                    |
 | `make run-el2`     | Same, with `virtualization=on`, to test the EL2 → EL1 transition                                      |
 | `make run-dtb`     | Run under QEMU with `fake_sm6375.dtb`, a DTB shaped like the SM6375 one (see `gen_fake_dtb.py`)       |
 | `make bootimg`     | Build `boot.img` (header v4) for `fastboot boot boot.img` on the Poco X4 Pro                          |
@@ -85,8 +87,9 @@ Target: Poco X4 Pro (SM6375 / Blair).
 | `src/main.rs`         | `kernel_main`, exception handler and panic handler                                              |
 | `src/boot.S`          | Entry point, arm64 image header, EL2 → EL1, vector table, secondary-CPU entry                   |
 | `linker.ld`           | Linker script; `.init_array` is collected explicitly and run from `kernel_main`                 |
-| `src/*.rs` | Kernel modules: `fdt`, `mmu`, `pmm`, `mem`, `aspace`, `gic`, `irq`, `timer`, `smp`, `sched`, `proc`, `elf`, `syscall`, `ipc`, `port`, `shm`, `obj`, `initramfs`, `platform`, `uart`, `console`, `wdt`, `sync`, `config`, `fs`, `virtio_blk` |
+| `src/*.rs` | Kernel modules: `fdt`, `mmu`, `pmm`, `mem`, `aspace`, `gic`, `irq`, `timer`, `smp`, `sched`, `proc`, `elf`, `syscall`, `ipc`, `port`, `shm`, `obj`, `initramfs`, `platform`, `uart`, `console`, `wdt`, `sync`, `config`, `fs`, `virtio_blk`, `virtio_input`, `fb`, `fwcfg`, `font8x16` |
 | `src/fs.rs`, `src/virtio_blk.rs` | ext2 over a polled virtio-blk driver (v1/v2). Declared in `main.rs` and mounted at boot (`virtio_blk::init` → `fs::init`) |
+| `src/fb.rs`, `src/fwcfg.rs`, `src/font8x16.rs`, `src/virtio_input.rs` | QEMU `ramfb` text console: fw_cfg DMA client, linear XRGB8888 surface with an 8×16 font, and a virtio keyboard driver |
 | `src/drivers/`        | SM6375 drivers: `gcc_sm6375`, `spmi`, `pmic_sm6375`, `geni_uart`, `msm_uart`, `pinmux`, `smmu`, `ufs`, `gpt`, `clock_verify`, `vibro` |
 | `user/`               | Independent userspace crate `vv1raos-user` (selftest, shell)                                    |
 | `make_initramfs.rs`   | Host tool that builds the cpio initramfs                                                        |
@@ -125,7 +128,11 @@ Fatal setup errors (invalid DTB, no RAM, no GICv3 node, `CNTFRQ_EL0 == 0`) are l
 - **PL011** (QEMU `virt`): base address from the DTB.
 - **GENI SE UART** (SM6375): the legacy UARTDM drivers (`uart.rs`, `msm_uart.rs`) are not used on this SoC, since every UART is a GENI serial engine inside QUPv3. On the Poco X4 Pro the console node is `/soc/qcom,qup_uart@4c8c000` (`compatible = "qcom,msm-geni-console"`). The driver assumes XBL/ABL has already configured the engine in UART mode with clocks on; it only selects FIFO mode, clears pending interrupts, and polls the TX path. **It is transmit-only: there is no receive support yet.**
 
-When both consoles are present, output goes to both (under QEMU this exercises the GENI path too). `emergency_write` bypasses the console lock and is used by the exception and panic handlers. Input comes only from the PL011: the `read` syscall (used by the shell) waits on it, so there is no keyboard input on the phone yet.
+When both consoles are present, output goes to both (under QEMU this exercises the GENI path too). `emergency_write` bypasses the console lock and is used by the exception and panic handlers.
+
+- **Framebuffer** (QEMU `virt`, `make run-gui`): the `ramfb` device is configured through fw_cfg DMA (`src/fwcfg.rs`); console output is mirrored into a 1024×768 XRGB8888 surface (`src/fb.rs`) using an 8×16 Terminus bitmap font (`src/font8x16.rs`). ANSI CSI `2J`/`H` are handled, so the shell's `clear` works. A `virtio-keyboard-device` is decoded by `src/virtio_input.rs` (US layout, Shift and CapsLock) and fed into the same read path as the UART. Without `-device ramfb` the framebuffer stays disabled and nothing changes.
+
+Input comes from the PL011 UART and, under QEMU with a virtio keyboard, from that keyboard; there is still no keyboard input on the phone.
 
 ## Platform driver model
 

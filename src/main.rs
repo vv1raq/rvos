@@ -7,8 +7,11 @@ mod aspace;
 mod config;
 mod drivers;
 mod elf;
+mod fb;
 mod fdt;
+mod font8x16;
 mod fs;
+mod fwcfg;
 mod gic;
 mod initramfs;
 mod ipc;
@@ -28,6 +31,7 @@ mod syscall;
 mod timer;
 mod uart;
 mod virtio_blk;
+mod virtio_input;
 mod wdt;
 
 use core::arch::{asm, global_asm};
@@ -127,6 +131,14 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     }
 
     console::init(uart, info.as_ref().and_then(|i| i.geni_uart));
+
+    // QEMU virt exposes fw_cfg (0x0902_0000) and, with `-device ramfb`, a
+    // linear framebuffer. Configure it before the MMU is on; the surface lives
+    // in .bss and stays identity-mapped afterwards. Real hardware has PL011
+    // absent and never touches the fw_cfg window.
+    if info.as_ref().and_then(|i| i.pl011).is_some() {
+        crate::fb::init();
+    }
 
     kprintln!("mk: stage 8 boot");
     kprintln!("EL{}  MPIDR={:#x}", current_el(), mpidr());
@@ -238,6 +250,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     // virtio_blk::init сканирует FDT-узлы virtio-mmio и инициализирует устройство.
     virtio_blk::init(&info);
     fs::init();
+
+    // virtio-keyboard-device (also a virtio-mmio node); input feeds console::read_byte.
+    virtio_input::init(&info);
 
     // Теперь UFS готов — загружаем initramfs (сначала UFS ESP, потом DTB fallback)
     initramfs::init(&info);

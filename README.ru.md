@@ -29,6 +29,7 @@ vv1raos не зависит от Android или Linux. Это ядро `#![no_st
 - SMP: до 4 ядер, запускаемых через PSCI `CPU_ON`, per-CPU состояние, IPI, приоритетный планировщик с вытеснением
 - cpio `initramfs`; ядро передаёт управление `init` (PID 1) в EL0, который запускает сервисы, тесты и оболочку
 - ext2 поверх polled-драйвера virtio-blk (v1/v2): монтирование, `ls`, чтение, запись/создание/truncate, `mkdir`, `rm`, `stat`, `rename` на блок-томе
+- Графическая консоль: framebuffer `ramfb` (1024×768, шрифт 8×16) и virtio-клавиатура — `make run-gui` открывает окно QEMU с рабочим вводом и выводом
 - Модель платформенных устройств на основе DTB, драйверы регистрируются через `.init_array` (см. раздел «Модель платформенных драйверов»)
 - Драйверы SM6375: GCC clocks, SPMI, PMIC, GENI UART, TLMM pinmux, Apps SMMU (обход SID), UFS, GPT, верификация дерева тактовых сигналов и вибромотор как индикатор для диагностики загрузки без консоли
 - Обработчик исключений, выводящий регистры, backtrace по указателю кадра, слова стека и обход таблиц страниц упавшего процесса
@@ -39,7 +40,7 @@ vv1raos не зависит от Android или Linux. Это ядро `#![no_st
   - таргетом `aarch64-unknown-none-softfloat`;
   - компонентом `llvm-tools` (Makefile находит `llvm-objcopy` в sysroot Rust).
 - `make`.
-- `qemu-system-aarch64` (для `run`, `run-el2`, `run-dtb`).
+- `qemu-system-aarch64` (для `run`, `run-gui`, `run-el2`, `run-dtb`); для `run-gui` нужен рабочий дисплей (в WSL — WSLg).
 - `mkbootimg` (для `bootimg` и `bootimg-qemu`).
 - `e2fsprogs` (`mkfs.ext2`) для тестового ext2-тома `ext2.img`.
 
@@ -57,6 +58,7 @@ Makefile ставит `~/.cargo/bin` первым в `PATH`, чтобы испо
 | `make build` | Собирает userspace (`user/`), затем ядро, затем конвертирует ELF в raw-образ `kernel.bin` |
 | `make initramfs` | Собирает `initramfs.cpio` (компилирует и запускает `make_initramfs.rs` на хосте) |
 | `make run` | Запуск в QEMU `virt` (GICv3, 4 CPU, 512 MiB) на EL1 |
+| `make run-gui` | То же, но с `ramfb` и `virtio-keyboard-device`: вывод и ввод в окне QEMU |
 | `make run-el2` | То же, но с `virtualization=on` для проверки перехода EL2 → EL1 |
 | `make run-dtb` | Запуск в QEMU с `fake_sm6375.dtb` — DTB, повторяющим структуру реального SM6375 (см. `gen_fake_dtb.py`) |
 | `make bootimg` | Собирает `boot.img` (header v4) для `fastboot boot boot.img` на Poco X4 Pro |
@@ -84,8 +86,9 @@ ELF ядра — `target/aarch64-unknown-none-softfloat/release/mk` (крейт 
 | `src/main.rs` | `kernel_main`, обработчик исключений и panic-обработчик |
 | `src/boot.S` | Точка входа, заголовок образа arm64, EL2 → EL1, таблица векторов, вход вторичных CPU |
 | `linker.ld` | Линкер-скрипт; `.init_array` собирается явно и запускается из `kernel_main` |
-| `src/*.rs` | Модули ядра: `fdt`, `mmu`, `pmm`, `mem`, `aspace`, `gic`, `irq`, `timer`, `smp`, `sched`, `proc`, `elf`, `syscall`, `ipc`, `port`, `shm`, `obj`, `initramfs`, `platform`, `uart`, `console`, `wdt`, `sync`, `config`, `fs`, `virtio_blk` |
+| `src/*.rs` | Модули ядра: `fdt`, `mmu`, `pmm`, `mem`, `aspace`, `gic`, `irq`, `timer`, `smp`, `sched`, `proc`, `elf`, `syscall`, `ipc`, `port`, `shm`, `obj`, `initramfs`, `platform`, `uart`, `console`, `wdt`, `sync`, `config`, `fs`, `virtio_blk`, `virtio_input`, `fb`, `fwcfg`, `font8x16` |
 | `src/fs.rs`, `src/virtio_blk.rs` | ext2 поверх polled-драйвера virtio-blk (v1/v2). Объявлены в `main.rs` и монтируются при загрузке (`virtio_blk::init` → `fs::init`) |
+| `src/fb.rs`, `src/fwcfg.rs`, `src/font8x16.rs`, `src/virtio_input.rs` | Текстовая консоль QEMU `ramfb`: клиент fw_cfg DMA, линейный XRGB8888-буфер со шрифтом 8×16 и драйвер virtio-клавиатуры |
 | `src/drivers/` | Драйверы SM6375: `gcc_sm6375`, `spmi`, `pmic_sm6375`, `geni_uart`, `msm_uart`, `pinmux`, `smmu`, `ufs`, `gpt`, `clock_verify`, `vibro` |
 | `user/` | Независимый крейт userspace `vv1raos-user` (selftest, shell) |
 | `make_initramfs.rs` | Хостовый инструмент для сборки cpio initramfs |
@@ -124,7 +127,11 @@ ELF ядра — `target/aarch64-unknown-none-softfloat/release/mk` (крейт 
 - **PL011** (QEMU `virt`): базовый адрес из DTB.
 - **GENI SE UART** (SM6375): легаси-драйверы UARTDM (`uart.rs`, `msm_uart.rs`) на этом SoC не используются, так как каждый UART — это GENI serial engine внутри QUPv3. На Poco X4 Pro консольный узел — `/soc/qcom,qup_uart@4c8c000` (`compatible = "qcom,msm-geni-console"`). Драйвер предполагает, что XBL/ABL уже настроил движок в режиме UART с включёнными тактовыми сигналами; он только выбирает режим FIFO, очищает ожидающие прерывания и опрашивает путь TX. **Он работает только на передачу: приёма пока нет.**
 
-Если присутствуют обе консоли, вывод идёт в обе (под QEMU это заодно проверяет путь GENI). `emergency_write` обходит блокировку консоли и используется обработчиками исключений и panic. Ввод идёт только с PL011: системный вызов `read` (используется оболочкой) ждёт на нём, поэтому ввода с клавиатуры на телефоне пока нет.
+Если присутствуют обе консоли, вывод идёт в обе (под QEMU это заодно проверяет путь GENI). `emergency_write` обходит блокировку консоли и используется обработчиками исключений и panic.
+
+- **Framebuffer** (QEMU `virt`, `make run-gui`): устройство `ramfb` настраивается через fw_cfg DMA (`src/fwcfg.rs`); вывод консоли дублируется в линейный XRGB8888-буфер 1024×768 (`src/fb.rs`) растровым шрифтом Terminus 8×16 (`src/font8x16.rs`). Обрабатываются ANSI CSI `2J`/`H`, поэтому `clear` в шелле работает. `virtio-keyboard-device` декодируется в `src/virtio_input.rs` (раскладка US, Shift и CapsLock) и попадает в тот же путь чтения, что и UART. Без `-device ramfb` framebuffer выключен и ничего не меняется.
+
+Ввод идёт с PL011 UART и — под QEMU с virtio-клавиатурой — с неё; на телефоне ввода с клавиатуры по-прежнему нет.
 
 ## Модель платформенных драйверов
 

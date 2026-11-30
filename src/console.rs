@@ -38,6 +38,8 @@ impl Write for Console {
                 }
                 geni_uart::putc(b);
             }
+            // Framebuffer (QEMU ramfb) зеркалит вывод; без него — no-op.
+            crate::fb::write_byte(b);
         }
         Ok(())
     }
@@ -59,10 +61,16 @@ pub fn _print(args: fmt::Arguments) {
     let _ = c.write_fmt(args);
 }
 
-/// Считывает байт с UART, если доступен.
+/// Считывает байт с UART или virtio-клавиатуры, если доступен.
 pub fn read_byte() -> Option<u8> {
-    let c = CONSOLE.lock();
-    c.uart.as_ref().and_then(|u| u.getc())
+    let u = {
+        let c = CONSOLE.lock();
+        c.uart.as_ref().and_then(|u| u.getc())
+    };
+    if u.is_some() {
+        return u;
+    }
+    crate::virtio_input::read_byte()
 }
 
 #[macro_export]

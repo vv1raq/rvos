@@ -35,6 +35,11 @@ initramfs:
 run: build initramfs
 > $(QEMU) -machine $(MACH)
 
+# Графическая консоль: окно QEMU с ramfb и virtio-клавиатурой
+# (ввод — в окне, serial остаётся как fallback). Нужен дисплей/WSLg.
+run-gui: build initramfs
+> $(QEMU) -device ramfb -device virtio-keyboard-device -machine $(MACH)
+
 # Старт в EL2: проверяет путь EL2 -> EL1
 run-el2: build initramfs
 > $(QEMU) -machine $(MACH),virtualization=on
@@ -57,4 +62,4 @@ bootimg-qemu: build initramfs
 clean-disk:
 > rm -f $(EXT2) fat32.img
 
-.PHONY: build initramfs run run-el2 run-dtb bootimg bootimg-qemu clean-disk
+.PHONY: build initramfs run run-gui run-el2 run-dtb bootimg bootimg-qemu clean-disk

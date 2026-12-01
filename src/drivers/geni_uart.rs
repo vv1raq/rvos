@@ -32,6 +32,12 @@ mod reg {
     pub const SE_GENI_TX_FIFOn: usize = 0x700;
     /// Watermark TX
     pub const SE_GENI_TX_WATERMARK_REG: usize = 0x80C;
+    /// RX FIFO (слово = 4 байта, упаковка little-endian)
+    pub const SE_GENI_RX_FIFOn: usize = 0x780;
+    /// Статус RX FIFO: биты [5:0] = word count (количество слов в FIFO)
+    pub const SE_GENI_RX_FIFO_STATUS: usize = 0x804;
+    /// Watermark RX
+    pub const SE_GENI_RX_WATERMARK_REG: usize = 0x810;
 }
 
 // UART TX opcode GENI M_CMD
@@ -60,6 +66,8 @@ pub fn early_init(base: usize) {
     wr(base, reg::SE_GENI_DMA_MODE_EN, 0);
     // TX watermark: не критично для поллинга
     wr(base, reg::SE_GENI_TX_WATERMARK_REG, 0);
+    // RX watermark: срабатывает при 1 слове в FIFO
+    wr(base, reg::SE_GENI_RX_WATERMARK_REG, 1);
     // Сбросить висящие прерывания от ABL
     wr(base, reg::SE_GENI_M_IRQ_CLEAR, 0xFFFF_FFFF);
     wr(base, reg::SE_GENI_S_IRQ_CLEAR, 0xFFFF_FFFF);
@@ -114,7 +122,25 @@ pub fn base() -> Option<usize> {
     *GENI_BASE.lock()
 }
 
-/// Приём пока не реализован (ранняя консоль только на вывод).
+/// Проверка, есть ли данные в RX FIFO.
+fn rx_ready(base: usize) -> bool {
+    // RX_FIFO_STATUS биты [5:0] = word count
+    (rd(base, reg::SE_GENI_RX_FIFO_STATUS) & 0x3F) != 0
+}
+
+/// Получить байт из GENI UART (неблокирующий).
+/// Возвращает Some(byte) если данные есть, None если FIFO пуст.
 pub fn getc() -> Option<u8> {
-    None
+    let base = *GENI_BASE.lock();
+    let Some(base) = base else { return None };
+
+    // Проверяем, есть ли данные в RX FIFO
+    if !rx_ready(base) {
+        return None;
+    }
+
+    // Читаем слово из RX FIFO (4 байта, little-endian)
+    let word = rd(base, reg::SE_GENI_RX_FIFOn);
+    // Возвращаем младший байт
+    Some((word & 0xFF) as u8)
 }

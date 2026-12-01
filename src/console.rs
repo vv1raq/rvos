@@ -15,7 +15,10 @@ pub struct Console {
 
 impl Console {
     const fn new() -> Self {
-        Self { uart: None, geni: false }
+        Self {
+            uart: None,
+            geni: false,
+        }
     }
 }
 
@@ -49,7 +52,10 @@ static CONSOLE: SpinLock<Console> = SpinLock::new(Console::new());
 
 /// Инициализация консоли: PL011 (QEMU) и/или GENI UART (телефон).
 pub fn init(uart: Option<Pl011>, geni: Option<usize>) {
-    EMERG_PL011.store(uart.as_ref().map(|u| u.base()).unwrap_or(0), Ordering::Release);
+    EMERG_PL011.store(
+        uart.as_ref().map(|u| u.base()).unwrap_or(0),
+        Ordering::Release,
+    );
     EMERG_GENI.store(geni.is_some(), Ordering::Release);
     let mut c = CONSOLE.lock();
     c.uart = uart;
@@ -61,8 +67,9 @@ pub fn _print(args: fmt::Arguments) {
     let _ = c.write_fmt(args);
 }
 
-/// Считывает байт с UART или virtio-клавиатуры, если доступен.
+/// Считывает байт с UART (PL011 или GENI) или virtio-клавиатуры, если доступен.
 pub fn read_byte() -> Option<u8> {
+    // Сначала проверяем PL011 (QEMU)
     let u = {
         let c = CONSOLE.lock();
         c.uart.as_ref().and_then(|u| u.getc())
@@ -70,6 +77,16 @@ pub fn read_byte() -> Option<u8> {
     if u.is_some() {
         return u;
     }
+
+    // Затем проверяем GENI UART (телефон SM6375)
+    let c = CONSOLE.lock();
+    if c.geni {
+        if let Some(ch) = geni_uart::getc() {
+            return Some(ch);
+        }
+    }
+
+    // И наконец virtio-клавиатура
     crate::virtio_input::read_byte()
 }
 
@@ -91,7 +108,9 @@ pub fn emergency_write(bytes: &[u8]) {
     let geni = EMERG_GENI.load(Ordering::Acquire);
     for &b in bytes {
         if pl011 != 0 {
-            unsafe { core::ptr::write_volatile(pl011 as *mut u32, b as u32); }
+            unsafe {
+                core::ptr::write_volatile(pl011 as *mut u32, b as u32);
+            }
         }
         if geni {
             if b == b'\n' {

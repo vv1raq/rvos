@@ -12,7 +12,7 @@ const MAX_DEPTH: usize = 16;
 const MAX_DTB_SIZE: usize = 8 * 1024 * 1024;
 pub const MAX_RAM: usize = 16;
 pub const MAX_NOMAP: usize = 64;
-pub const MAX_CPUS: usize = 4;
+pub const MAX_CPUS: usize = 8;
 pub const MAX_VIRTIO_MMIO: usize = 32;
 
 #[derive(Clone, Copy)]

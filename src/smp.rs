@@ -23,7 +23,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Максимум ядер, которые поднимает этот каркас. Совпадает с `fdt::MAX_CPUS`.
-pub const MAX_CPUS: usize = 4;
+pub const MAX_CPUS: usize = 8;
 /// SGI, которым CPU0 будит вторичные ядра.
 pub const IPI_RESCHED: u32 = 2;
 /// Сколько операций под спинлоком делает каждое вторичное ядро в самотесте.
@@ -38,6 +38,10 @@ struct PerCpu {
     gic_rd: AtomicUsize,
     online: AtomicU32,
     ipis: AtomicU32,
+    /// Тики таймера, обработанные на этом CPU.
+    ticks: AtomicU64,
+    /// Переключения контекста, выполненные на этом CPU.
+    switches: AtomicU64,
     /// Текущий поток на этом CPU (индекс в таблице планировщика).
     current: AtomicUsize,
     /// pid текущего потока (0 — поток ядра / idle).
@@ -54,6 +58,8 @@ impl PerCpu {
             gic_rd: AtomicUsize::new(0),
             online: AtomicU32::new(0),
             ipis: AtomicU32::new(0),
+            ticks: AtomicU64::new(0),
+            switches: AtomicU64::new(0),
             current: AtomicUsize::new(0),
             current_pid: AtomicUsize::new(0),
             need_resched: AtomicU32::new(0),
@@ -245,6 +251,7 @@ pub fn init(info: &BootInfo) {
         slot += 1;
     }
     kprintln!("SMP  {} of {} CPU online", online_count(), n);
+    kprintln!("smp: started {} cpus", online_count());
 }
 
 /// Отправляет SGI `intid` на ядро `cpu`.
@@ -283,6 +290,36 @@ pub fn on_ipi(_intid: u32) {
 pub fn ipi_count(cpu: usize) -> u32 {
     if cpu < MAX_CPUS {
         PER_CPU[cpu].ipis.load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// Учитывает тик таймера на текущем CPU.
+#[inline]
+pub fn count_tick() {
+    current().ticks.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Учитывает переключение контекста на текущем CPU.
+#[inline]
+pub fn count_switch() {
+    current().switches.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Тики таймера, обработанные на CPU `cpu`.
+pub fn tick_count(cpu: usize) -> u64 {
+    if cpu < MAX_CPUS {
+        PER_CPU[cpu].ticks.load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
+/// Переключения контекста, выполненные на CPU `cpu`.
+pub fn switch_count(cpu: usize) -> u64 {
+    if cpu < MAX_CPUS {
+        PER_CPU[cpu].switches.load(Ordering::Relaxed)
     } else {
         0
     }

@@ -102,7 +102,7 @@ Target: Poco X4 Pro (SM6375 / Blair).
 
 1. Masks all exceptions (DAIF) and checks the current exception level; EL2 is dropped to EL1 (`HCR_EL2.RW = 1`, counter access enabled, GICv3 system-register access enabled), EL1 is used directly. The MPIDR check is skipped on purpose: SM6375's CPU0 has `Aff1 = 1`.
 2. At EL1: MMU and caches off, stack set up, `VBAR_EL1` installed, FP/SIMD enabled, BSS cleared, then `kernel_main(dtb)`.
-3. Secondary cores enter at `secondary_entry` (via PSCI `CPU_ON`), repeat the EL2 → EL1 drop, take a 32 KiB stack from `__secondary_stacks` (four slots, indexed by the CPU slot number), and call `secondary_main`.
+3. Secondary cores enter at `secondary_entry` (via PSCI `CPU_ON`), repeat the EL2 → EL1 drop, take a 32 KiB stack from `__secondary_stacks` (eight slots, indexed by the CPU slot number), and call `secondary_main`.
 
 The arm64 image header declares a little-endian kernel with 4 KiB pages.
 
@@ -178,7 +178,7 @@ Process limits (`proc.rs`): 8 processes, 8 threads per process, 16 capabilities 
 - The kernel preempts only on return to EL0 (and at its own scheduling points such as idle, sleep and IPC), never in the middle of EL1 code.
 - A `wake` that arrives before the thread has blocked is remembered, so wake-ups are not lost on SMP.
 - IPIs use SGI 2 (`IPI_RESCHED`). Only CPU0 advances the global tick counter.
-- At most 4 cores are used (`MAX_CPUS = 4`, taken from the first four `cpu@` nodes of the DTB). SM6375 has 8 cores.
+- All 8 cores are used (`MAX_CPUS = 8`, taken from the `cpu@` nodes of the DTB), matching SM6375.
 - Locks: `SpinLock` masks IRQs on the current core while held. `IrqGuard` is a single-core critical section.
 
 ### Objects and capabilities
@@ -408,7 +408,7 @@ If the kernel faults, `exception_handler` prints the exception vector, `ESR`, `E
 - [x] SCSI `WRITE(10)` for persistence (logs, configuration) (`ufs_write_sectors`)
 - [x] UART receive on the GENI console (`geni_uart::getc()`)
 - [x] QEMU virt drivers: PL011, GIC-v3, Timer, VirtIO MMIO (32 devices)
-- [ ] Use all 8 SM6375 cores (`MAX_CPUS` is 4)
+- [x] Use all 8 SM6375 cores (`MAX_CPUS` is 8)
 - [ ] Compressed (deflate) gzip support for the initramfs (partial: stored blocks only)
 - [x] READ CAPACITY
 - [x] GPT ESP lookup

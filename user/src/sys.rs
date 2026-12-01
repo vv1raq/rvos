@@ -57,6 +57,7 @@ const SYS_FS_STATS: u64 = 42;
 const SYS_GPT_LIST: u64 = 43;
 const SYS_GPT_FIND_BY_TYPE: u64 = 44;
 const SYS_GPT_FIND_BY_NAME: u64 = 45;
+const SYS_CPU_STATS: u64 = 46;
 const SYS_SPAWN: u64 = 37;
 const SYS_WAIT: u64 = 38;
 const SYS_MEM_STATS: u64 = 39;
@@ -340,6 +341,44 @@ pub fn mem_stats() -> (u64, u64) {
 pub fn kstats() -> (u64, u64, u64) {
     let r = svc(SYS_KSTATS, 0, 0, 0, 0, 0);
     (r[0], r[1], r[2])
+}
+
+/// Per-CPU статистика (wire-формат ядра: 32 байта).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CpuStat {
+    pub online: u32,
+    pub cpu: u32,
+    pub ticks: u64,
+    pub ipis: u64,
+    pub switches: u64,
+}
+
+impl CpuStat {
+    pub const EMPTY: CpuStat = CpuStat {
+        online: 0,
+        cpu: 0,
+        ticks: 0,
+        ipis: 0,
+        switches: 0,
+    };
+
+    pub fn is_online(&self) -> bool {
+        self.online != 0
+    }
+}
+
+/// Заполняет `out` статистикой по CPU. Возвращает число записей.
+pub fn cpu_stats(out: &mut [CpuStat]) -> Option<usize> {
+    if out.is_empty() {
+        return None;
+    }
+    let r = svc(SYS_CPU_STATS, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0);
+    if r[0] == u64::MAX {
+        None
+    } else {
+        Some(r[0] as usize)
+    }
 }
 
 /// true — предыдущий Enter пришёл как CR, и следующий LF нужно проглотить.

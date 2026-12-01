@@ -393,6 +393,7 @@ fn do_switch(cur: usize, next: usize) {
         s.threads[next].slice = SLICE_TICKS;
         s.threads[next].cpu = cpu;
         SWITCHES.fetch_add(1, Ordering::Relaxed);
+        smp::count_switch();
 
         let sp0: u64;
         unsafe { asm!("mrs {}, sp_el0", out(reg) sp0, options(nomem, nostack, preserves_flags)) };
@@ -427,6 +428,7 @@ pub fn on_tick() {
         return;
     }
     let cpu = smp::current_cpu_index();
+    smp::count_tick();
     let now = timer::ticks();
     let mut expired = [0usize; MAX_THREADS];
     let mut ne = 0;

@@ -103,6 +103,7 @@ fn print_help() {
     shout!("  exit                  - exit shell");
     shout!("  fastfetch             - show system info");
     shout!("  gpt                   - list GPT partitions");
+    shout!("  kstats                - per-CPU statistics");
 }
 
 fn cmd_ls(sh: &Shell, arg: &str) {
@@ -331,6 +332,32 @@ fn cmd_gpt() {
     }
 }
 
+fn cmd_kstats() {
+    let mut stats = [sys::CpuStat::EMPTY; 8];
+    match sys::cpu_stats(&mut stats) {
+        Some(n) => {
+            let (calls, replies, switches) = sys::kstats();
+            shout!(
+                "Kernel: ipc calls={} replies={} context switches={}",
+                calls, replies, switches
+            );
+            shout!("CPU  Online  Ticks        IPIs       Switches");
+            for i in 0..n {
+                let s = &stats[i];
+                shout!(
+                    "  {:<2} {:<6} {:>12} {:>10} {:>12}",
+                    s.cpu,
+                    if s.is_online() { "yes" } else { "no" },
+                    s.ticks,
+                    s.ipis,
+                    s.switches
+                );
+            }
+        }
+        None => shout!("kstats: failed to read CPU stats"),
+    }
+}
+
 fn cmd_fastfetch(sh: &Shell) {
     // Логотип v1ra
     shout!("               _           ");
@@ -410,6 +437,7 @@ pub fn run() -> ! {
             "clear" => sys::write_console(b"\x1b[2J\x1b[H"),
             "exit" => sys::exit(0),
             "gpt" => cmd_gpt(),
+            "kstats" => cmd_kstats(),
             _ => shout!("unknown command: {} (type 'help')", cmd),
         }
     }

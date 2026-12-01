@@ -7,7 +7,7 @@ use crate::{
     aspace::{AddressSpace, HEAP_BASE, HEAP_END, USER_BASE, USER_END},
     ipc::{self, Msg, ERR_AGAIN, ERR_CANCELED, ERR_INVAL, ERR_NOMEM, ERR_TIMEOUT},
     mmu::Mem,
-    obj, fs, pmm, port, proc, sched, shm, timer,
+    obj, fs, pmm, port, proc, sched, shm, smp, timer,
 };
 use core::arch::asm;
 use proc::{MAP_ANON, MAP_SHM, RIGHT_GRANT, RIGHT_MAP, RIGHT_RECV, RIGHT_SEND};
@@ -70,6 +70,7 @@ pub const SYS_FS_STATS: u64 = 42; // (out_ptr) -> 0 | err; 5 x u32: block_size, 
 pub const SYS_GPT_LIST: u64 = 43; // (out_ptr, max_entries) -> count | err
 pub const SYS_GPT_FIND_BY_TYPE: u64 = 44; // (guid_ptr, out_ptr) -> 0 | err
 pub const SYS_GPT_FIND_BY_NAME: u64 = 45; // (name_ptr, name_len, out_ptr) -> 0 | err
+pub const SYS_CPU_STATS: u64 = 46;      // (out_ptr, max_entries) -> count | err; записи по 32 байта
 
 /// Окно для отображения разделяемой памяти в пользовательском адресном пространстве.
 pub const SHM_BASE: usize = USER_BASE + 0x10_0000;
@@ -594,6 +595,35 @@ fn sys_kstats(tf: &mut TrapFrame) -> u64 {
     calls as u64
 }
 
+/// Per-CPU статистика. Wire-формат записи (32 байта):
+/// online u32, cpu u32, ticks u64, ipis u64, context switches u64.
+fn sys_cpu_stats(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let out_ptr = tf.x[0] as usize;
+    let max_entries = tf.x[1] as usize;
+    if !user_ptr_ok(out_ptr) || max_entries == 0 {
+        return ERR;
+    }
+    let Some((root, asid)) = proc::root_of(pid) else { return ERR };
+    let asp = AddressSpace { root, asid };
+
+    let n = core::cmp::min(max_entries, smp::MAX_CPUS);
+    let mut buf = [0u8; 32 * smp::MAX_CPUS];
+    for i in 0..n {
+        let rec = &mut buf[i * 32..(i + 1) * 32];
+        rec[0..4].copy_from_slice(&(smp::is_online(i) as u32).to_le_bytes());
+        rec[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+        rec[8..16].copy_from_slice(&smp::tick_count(i).to_le_bytes());
+        rec[16..24].copy_from_slice(&(smp::ipi_count(i) as u64).to_le_bytes());
+        rec[24..32].copy_from_slice(&smp::switch_count(i).to_le_bytes());
+    }
+
+    if !asp.copy_to_user(out_ptr, &buf[..n * 32]) {
+        return ERR;
+    }
+    n as u64
+}
+
 // ---- Файловая система: ext2 поверх virtio-blk ----
 
 fn read_user_str<'a>(pid: usize, ptr: usize, len: usize, buf: &'a mut [u8; 128]) -> Result<&'a str, u64> {
@@ -897,6 +927,7 @@ fn dispatch(tf: &mut TrapFrame) -> u64 {
         SYS_GPT_LIST => sys_gpt_list(tf),
         SYS_GPT_FIND_BY_TYPE => sys_gpt_find_by_type(tf),
         SYS_GPT_FIND_BY_NAME => sys_gpt_find_by_name(tf),
+        SYS_CPU_STATS => sys_cpu_stats(tf),
         _ => ERR,
     }
 }

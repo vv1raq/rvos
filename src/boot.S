@@ -287,4 +287,4 @@ secondary_el1:
 .balign 16
 .global __secondary_stacks
 __secondary_stacks:
-    .space 4 * 0x8000
+    .space 8 * 0x8000

@@ -66,6 +66,10 @@ pub const SYS_FS_UNLINK: u64 = 33; // (path_ptr, path_len) -> 0 | err
 pub const SYS_FS_STAT: u64 = 34; // (path_ptr, path_len, out_ptr) -> 0 | err
 pub const SYS_FS_RENAME: u64 = 36; // (old_ptr, old_len, new_ptr, new_len) -> 0 | err
 pub const SYS_FS_STATS: u64 = 42; // (out_ptr) -> 0 | err; 5 x u32: block_size, blocks, free_blocks, inodes, free_inodes
+// GPT partition table
+pub const SYS_GPT_LIST: u64 = 43; // (out_ptr, max_entries) -> count | err
+pub const SYS_GPT_FIND_BY_TYPE: u64 = 44; // (guid_ptr, out_ptr) -> 0 | err
+pub const SYS_GPT_FIND_BY_NAME: u64 = 45; // (name_ptr, name_len, out_ptr) -> 0 | err
 
 /// Окно для отображения разделяемой памяти в пользовательском адресном пространстве.
 pub const SHM_BASE: usize = USER_BASE + 0x10_0000;
@@ -736,6 +740,102 @@ fn sys_fs_rename(tf: &mut TrapFrame) -> u64 {
     0
 }
 
+// ---- GPT Partition Table ----
+
+/// Wire format записи GPT (80 байт):
+/// type_guid[16], unique_guid[16], first_lba[8], last_lba[8], attributes[8], name[32] (UTF-16LE, 16 символов).
+fn gpt_partition_to_wire(part: &crate::drivers::gpt::GptPartition, out: &mut [u8]) {
+    out[0..16].copy_from_slice(&part.type_guid);
+    out[16..32].copy_from_slice(&part.unique_guid);
+    out[32..40].copy_from_slice(&part.first_lba.to_le_bytes());
+    out[40..48].copy_from_slice(&part.last_lba.to_le_bytes());
+    out[48..56].copy_from_slice(&part.attributes.to_le_bytes());
+    for i in 0..16 {
+        out[56 + i * 2..56 + i * 2 + 2].copy_from_slice(&part.name[i].to_le_bytes());
+    }
+}
+
+fn sys_gpt_list(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let out_ptr = tf.x[0] as usize;
+    let max_entries = tf.x[1] as usize;
+    if !user_ptr_ok(out_ptr) || max_entries == 0 {
+        return ERR;
+    }
+    let Some((root, asid)) = proc::root_of(pid) else { return ERR };
+    let asp = AddressSpace { root, asid };
+
+    // Разбор GPT по требованию (если ещё не кэширован).
+    let total = crate::drivers::gpt::gpt_partition_count();
+    let count = core::cmp::min(core::cmp::min(total, max_entries), 32);
+
+    let mut buf = [0u8; 80 * 32];
+    for i in 0..count {
+        if let Some(part) = crate::drivers::gpt::gpt_partition_at(i) {
+            gpt_partition_to_wire(&part, &mut buf[i * 80..(i + 1) * 80]);
+        }
+    }
+
+    if !asp.copy_to_user(out_ptr, &buf[..count * 80]) {
+        return ERR;
+    }
+    count as u64
+}
+
+fn sys_gpt_find_by_type(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let guid_ptr = tf.x[0] as usize;
+    let out_ptr = tf.x[1] as usize;
+    if !user_ptr_ok(guid_ptr) || !user_ptr_ok(out_ptr) {
+        return ERR;
+    }
+    let Some((root, asid)) = proc::root_of(pid) else { return ERR };
+    let asp = AddressSpace { root, asid };
+
+    let mut guid = [0u8; 16];
+    if !asp.copy_from_user(guid_ptr, &mut guid) {
+        return ERR;
+    }
+
+    let Some(part) = crate::drivers::gpt::gpt_find_by_type(&guid) else { return ERR };
+
+    let mut out = [0u8; 80];
+    gpt_partition_to_wire(&part, &mut out);
+
+    if !asp.copy_to_user(out_ptr, &out) {
+        return ERR;
+    }
+    0
+}
+
+fn sys_gpt_find_by_name(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let name_ptr = tf.x[0] as usize;
+    let name_len = tf.x[1] as usize;
+    let out_ptr = tf.x[2] as usize;
+    if !user_ptr_ok(name_ptr) || !user_ptr_ok(out_ptr) || name_len == 0 || name_len > 63 {
+        return ERR;
+    }
+    let Some((root, asid)) = proc::root_of(pid) else { return ERR };
+    let asp = AddressSpace { root, asid };
+
+    let mut name_buf = [0u8; 64];
+    if !asp.copy_from_user(name_ptr, &mut name_buf[..name_len]) {
+        return ERR;
+    }
+    let Ok(name) = core::str::from_utf8(&name_buf[..name_len]) else { return ERR };
+
+    let Some(part) = crate::drivers::gpt::gpt_find_by_name(name) else { return ERR };
+
+    let mut out = [0u8; 80];
+    gpt_partition_to_wire(&part, &mut out);
+
+    if !asp.copy_to_user(out_ptr, &out) {
+        return ERR;
+    }
+    0
+}
+
 fn dispatch(tf: &mut TrapFrame) -> u64 {
     let pid = sched::current_pid();
     match tf.x[8] {
@@ -794,6 +894,9 @@ fn dispatch(tf: &mut TrapFrame) -> u64 {
         SYS_FS_STAT => sys_fs_stat(tf),
         SYS_FS_RENAME => sys_fs_rename(tf),
         SYS_FS_STATS => sys_fs_stats(tf),
+        SYS_GPT_LIST => sys_gpt_list(tf),
+        SYS_GPT_FIND_BY_TYPE => sys_gpt_find_by_type(tf),
+        SYS_GPT_FIND_BY_NAME => sys_gpt_find_by_name(tf),
         _ => ERR,
     }
 }

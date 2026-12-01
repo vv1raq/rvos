@@ -102,6 +102,7 @@ fn print_help() {
     shout!("  clear                 - clear screen (ANSI)");
     shout!("  exit                  - exit shell");
     shout!("  fastfetch             - show system info");
+    shout!("  gpt                   - list GPT partitions");
 }
 
 fn cmd_ls(sh: &Shell, arg: &str) {
@@ -300,6 +301,36 @@ fn cmd_tree(sh: &Shell, arg: &str) {
     tree_walk(path, 1);
 }
 
+fn cmd_gpt() {
+    let mut parts = [sys::GptPartition::EMPTY; 32];
+    match sys::gpt_list(&mut parts) {
+        Some(n) => {
+            shout!("GPT Partitions ({}):", n);
+            shout!("  #  Type GUID                             First LBA    Last LBA    Size(MiB)  Name");
+            for i in 0..n {
+                let p = &parts[i];
+                let tg = &p.type_guid;
+                let mut nbuf = [0u8; 64];
+                let nlen = p.write_name(&mut nbuf);
+                let name = core::str::from_utf8(&nbuf[..nlen]).unwrap_or("?");
+                // Оценка размера по 512-байтовым LBA (стандарт GPT).
+                let size_mib = p.size_sectors() * 512 / (1024 * 1024);
+                shout!(
+                    "  {:<2} {:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x} {:>11} {:>11} {:>9}  {}",
+                    i,
+                    tg[3], tg[2], tg[1], tg[0],
+                    tg[5], tg[4],
+                    tg[7], tg[6],
+                    tg[8], tg[9],
+                    tg[10], tg[11], tg[12], tg[13], tg[14], tg[15],
+                    p.first_lba, p.last_lba, size_mib, name
+                );
+            }
+        }
+        None => shout!("gpt: failed to read partitions"),
+    }
+}
+
 fn cmd_fastfetch(sh: &Shell) {
     // Логотип v1ra
     shout!("               _           ");
@@ -378,6 +409,7 @@ pub fn run() -> ! {
             "echo" => shout!("{}", arg),
             "clear" => sys::write_console(b"\x1b[2J\x1b[H"),
             "exit" => sys::exit(0),
+            "gpt" => cmd_gpt(),
             _ => shout!("unknown command: {} (type 'help')", cmd),
         }
     }

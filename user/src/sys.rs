@@ -54,6 +54,9 @@ const SYS_FS_UNLINK: u64 = 33;
 const SYS_FS_STAT: u64 = 34;
 const SYS_FS_RENAME: u64 = 36;
 const SYS_FS_STATS: u64 = 42;
+const SYS_GPT_LIST: u64 = 43;
+const SYS_GPT_FIND_BY_TYPE: u64 = 44;
+const SYS_GPT_FIND_BY_NAME: u64 = 45;
 const SYS_SPAWN: u64 = 37;
 const SYS_WAIT: u64 = 38;
 const SYS_MEM_STATS: u64 = 39;
@@ -445,4 +448,106 @@ pub fn putc(b: u8) {
 /// Отладочный вывод через SYS_WRITE (проходит через консоль), только для отладки.
 pub fn dbg_print(s: &str) {
     let _ = print_args(format_args!("{}\n", s));
+}
+
+/// GPT Partition entry (wire format: 80 байт).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GptPartition {
+    pub type_guid: [u8; 16],
+    pub unique_guid: [u8; 16],
+    pub first_lba: u64,
+    pub last_lba: u64,
+    pub attributes: u64,
+    pub name: [u16; 16], // UTF-16LE, максимум 16 символов
+}
+
+impl GptPartition {
+    pub const EMPTY: GptPartition = GptPartition {
+        type_guid: [0; 16],
+        unique_guid: [0; 16],
+        first_lba: 0,
+        last_lba: 0,
+        attributes: 0,
+        name: [0; 16],
+    };
+
+    /// Декодирует имя раздела (UTF-16LE -> UTF-8) в `buf`, возвращает длину в байтах.
+    pub fn write_name(&self, buf: &mut [u8]) -> usize {
+        let len = self.name.iter().position(|&c| c == 0).unwrap_or(self.name.len());
+        let mut n = 0usize;
+        for &u in &self.name[..len] {
+            let cp = u as u32;
+            if (0xD800..=0xDFFF).contains(&cp) {
+                continue; // одиночные суррогаты пропускаем
+            }
+            let mut tmp = [0u8; 3];
+            let need = if cp < 0x80 {
+                tmp[0] = cp as u8;
+                1
+            } else if cp < 0x800 {
+                tmp[0] = 0xC0 | (cp >> 6) as u8;
+                tmp[1] = 0x80 | (cp & 0x3F) as u8;
+                2
+            } else {
+                tmp[0] = 0xE0 | (cp >> 12) as u8;
+                tmp[1] = 0x80 | ((cp >> 6) & 0x3F) as u8;
+                tmp[2] = 0x80 | (cp & 0x3F) as u8;
+                3
+            };
+            if n + need > buf.len() {
+                break;
+            }
+            buf[n..n + need].copy_from_slice(&tmp[..need]);
+            n += need;
+        }
+        n
+    }
+
+    pub fn size_sectors(&self) -> u64 {
+        self.last_lba.saturating_sub(self.first_lba) + 1
+    }
+
+    pub fn is_esp(&self) -> bool {
+        const ESP_GUID: [u8; 16] = [
+            0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+            0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+        ];
+        self.type_guid == ESP_GUID
+    }
+}
+
+/// Список GPT разделов. Возвращает количество найденных разделов.
+pub fn gpt_list(out: &mut [GptPartition]) -> Option<usize> {
+    if out.is_empty() {
+        return None;
+    }
+    let r = svc(SYS_GPT_LIST, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0);
+    if r[0] == u64::MAX {
+        None
+    } else {
+        Some(r[0] as usize)
+    }
+}
+
+/// Найти раздел по Type GUID.
+pub fn gpt_find_by_type(guid: &[u8; 16]) -> Option<GptPartition> {
+    let mut part = GptPartition::EMPTY;
+    let r = svc(SYS_GPT_FIND_BY_TYPE, guid.as_ptr() as u64, &mut part as *mut _ as u64, 0, 0, 0);
+    if r[0] == u64::MAX {
+        None
+    } else {
+        Some(part)
+    }
+}
+
+/// Найти раздел по имени.
+pub fn gpt_find_by_name(name: &str) -> Option<GptPartition> {
+    let mut part = GptPartition::EMPTY;
+    let r = svc(SYS_GPT_FIND_BY_NAME, name.as_ptr() as u64, name.len() as u64, &mut part as *mut _ as u64, 0, 0);
+    if r[0] == u64::MAX {
+        None
+    } else {
+        Some(part)
+    }
 }

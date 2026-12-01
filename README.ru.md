@@ -1,5 +1,4 @@
-# vv1raos
-
+# rvos
 [English](README.md) | **Русский**
 
 Автономное (bare-metal) ядро для AArch64, написанное на Rust.

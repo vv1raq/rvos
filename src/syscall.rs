@@ -71,6 +71,8 @@ pub const SYS_GPT_LIST: u64 = 43; // (out_ptr, max_entries) -> count | err
 pub const SYS_GPT_FIND_BY_TYPE: u64 = 44; // (guid_ptr, out_ptr) -> 0 | err
 pub const SYS_GPT_FIND_BY_NAME: u64 = 45; // (name_ptr, name_len, out_ptr) -> 0 | err
 pub const SYS_CPU_STATS: u64 = 46;      // (out_ptr, max_entries) -> count | err; записи по 32 байта
+pub const SYS_PROC_LIST: u64 = 47;      // (out_ptr, max_entries) -> count | err; записи по 32 байта
+pub const SYS_KILL: u64 = 48;           // (pid) -> 0 | err; завершить чужой процесс
 
 /// Окно для отображения разделяемой памяти в пользовательском адресном пространстве.
 pub const SHM_BASE: usize = USER_BASE + 0x10_0000;
@@ -624,6 +626,54 @@ fn sys_cpu_stats(tf: &mut TrapFrame) -> u64 {
     n as u64
 }
 
+/// Список процессов. Wire-формат записи (32 байта):
+/// pid u32, parent u32, state u32 (1 alive / 2 zombie), nthreads u32, name[16].
+fn sys_proc_list(tf: &mut TrapFrame) -> u64 {
+    let pid = sched::current_pid();
+    let out_ptr = tf.x[0] as usize;
+    let max_entries = tf.x[1] as usize;
+    if !user_ptr_ok(out_ptr) || max_entries == 0 {
+        return ERR;
+    }
+    let Some((root, asid)) = proc::root_of(pid) else { return ERR };
+    let asp = AddressSpace { root, asid };
+
+    let n = core::cmp::min(max_entries, proc::MAX_PROCS);
+    let mut infos = [proc::ProcInfo::EMPTY; proc::MAX_PROCS];
+    let count = proc::list_procs(&mut infos[..n]);
+
+    let mut buf = [0u8; 32 * proc::MAX_PROCS];
+    for i in 0..count {
+        let p = &infos[i];
+        let rec = &mut buf[i * 32..(i + 1) * 32];
+        rec[0..4].copy_from_slice(&p.pid.to_le_bytes());
+        rec[4..8].copy_from_slice(&p.parent.to_le_bytes());
+        rec[8..12].copy_from_slice(&p.state.to_le_bytes());
+        rec[12..16].copy_from_slice(&p.nthreads.to_le_bytes());
+        rec[16..32].copy_from_slice(&p.name);
+    }
+
+    if !asp.copy_to_user(out_ptr, &buf[..count * 32]) {
+        return ERR;
+    }
+    count as u64
+}
+
+/// Принудительно завершает процесс `pid` (кроме PID 1 и самого вызывающего).
+fn sys_kill(tf: &mut TrapFrame) -> u64 {
+    let caller = sched::current_pid();
+    let pid = tf.x[0] as usize;
+    if pid == 0 || pid == caller || pid > proc::MAX_PROCS {
+        return ERR;
+    }
+    if !proc::kill_other(pid, 137) {
+        return ERR;
+    }
+    // Если убитый — наш ребёнок, сразу забираем zombie, чтобы не занимать слот.
+    let _ = proc::try_wait(pid, caller);
+    0
+}
+
 // ---- Файловая система: ext2 поверх virtio-blk ----
 
 fn read_user_str<'a>(pid: usize, ptr: usize, len: usize, buf: &'a mut [u8; 128]) -> Result<&'a str, u64> {
@@ -928,6 +978,8 @@ fn dispatch(tf: &mut TrapFrame) -> u64 {
         SYS_GPT_FIND_BY_TYPE => sys_gpt_find_by_type(tf),
         SYS_GPT_FIND_BY_NAME => sys_gpt_find_by_name(tf),
         SYS_CPU_STATS => sys_cpu_stats(tf),
+        SYS_PROC_LIST => sys_proc_list(tf),
+        SYS_KILL => sys_kill(tf),
         _ => ERR,
     }
 }

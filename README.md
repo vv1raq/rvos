@@ -227,6 +227,10 @@ The kernel finds the ramdisk through `/chosen` (`linux,initrd-start` and `linux,
 - `dir_index`, `sparse_super`, `resize_inode` and similar features created by `mkfs.ext2` are safe to leave enabled: small directories are stored linearly and the kernel writes the bitmaps/group descriptors itself.
 - `make clean-disk` removes the image; the next build formats a fresh one.
 
+### Shell (`rvsh`)
+
+`user/src/shell.rs` implements the EL0 shell. It has a line editor (arrows, Home/End, Delete, Ctrl-A/E/U/K/L), a 16-entry command history (`Up`/`Down`, `history`), Tab completion for command names and paths, and a colored prompt. Alongside the filesystem commands it provides `ps`, `run <name> [a0] [a1]` (foreground, waits), `spawn` (background), `kill <pid>`, `free`, `uptime`, `uname`, `sleep`, `gpt`, `kstats`, and an extended `fastfetch` (online CPUs, uptime, memory, processes). `ls` sorts entries, colors directories blue and accepts `-l`; `ll` is an alias for `ls -l`.
+
 ## UFS driver (SM6375)
 
 > **Status: rewritten, not verified on hardware.**

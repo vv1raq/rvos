@@ -351,7 +351,7 @@ fn pick_next(s: &Sched, cpu: usize, strict: bool) -> usize {
     if best != NONE {
         return best;
     }
-    if cur_running {
+    if cur_running && !s.threads[cur].kill_pending {
         return cur;
     }
     // Нет готовых и текущий не Running — уходим в idle-поток этого ядра.

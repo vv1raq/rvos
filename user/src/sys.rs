@@ -58,6 +58,8 @@ const SYS_GPT_LIST: u64 = 43;
 const SYS_GPT_FIND_BY_TYPE: u64 = 44;
 const SYS_GPT_FIND_BY_NAME: u64 = 45;
 const SYS_CPU_STATS: u64 = 46;
+const SYS_PROC_LIST: u64 = 47;
+const SYS_KILL: u64 = 48;
 const SYS_SPAWN: u64 = 37;
 const SYS_WAIT: u64 = 38;
 const SYS_MEM_STATS: u64 = 39;
@@ -379,6 +381,58 @@ pub fn cpu_stats(out: &mut [CpuStat]) -> Option<usize> {
     } else {
         Some(r[0] as usize)
     }
+}
+
+/// Запись таблицы процессов (wire-формат ядра: 32 байта).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub parent: u32,
+    pub state: u32, // 1 — живой, 2 — zombie
+    pub nthreads: u32,
+    pub name: [u8; 16],
+}
+
+impl ProcInfo {
+    pub const EMPTY: ProcInfo = ProcInfo {
+        pid: 0,
+        parent: 0,
+        state: 0,
+        nthreads: 0,
+        name: [0; 16],
+    };
+
+    pub fn is_alive(&self) -> bool {
+        self.state == 1
+    }
+
+    pub fn is_zombie(&self) -> bool {
+        self.state == 2
+    }
+
+    pub fn name_str(&self) -> &str {
+        let n = self.name.iter().position(|&c| c == 0).unwrap_or(self.name.len());
+        core::str::from_utf8(&self.name[..n]).unwrap_or("?")
+    }
+}
+
+/// Снимок таблицы процессов. Возвращает число записей.
+pub fn proc_list(out: &mut [ProcInfo]) -> Option<usize> {
+    if out.is_empty() {
+        return None;
+    }
+    let r = svc(SYS_PROC_LIST, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0);
+    if r[0] == u64::MAX {
+        None
+    } else {
+        Some(r[0] as usize)
+    }
+}
+
+/// Принудительно завершить процесс `pid` (SIGKILL).
+pub fn kill(pid: u64) -> bool {
+    svc(SYS_KILL, pid, 0, 0, 0, 0)[0] == 0
 }
 
 /// true — предыдущий Enter пришёл как CR, и следующий LF нужно проглотить.

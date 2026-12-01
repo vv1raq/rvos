@@ -66,6 +66,8 @@ struct Process {
     exit_code: u64,
     nthreads: usize,
     max_prio: u8,
+    /// Имя процесса (из ELF/initramfs), для `ps` и отладки.
+    name: [u8; 16],
     caps: [Cap; MAX_CAPS],
     maps: [MapRec; MAX_MAPS],
 }
@@ -79,11 +81,56 @@ const PROC_NEW: Process = Process {
     exit_code: 0,
     nthreads: 0,
     max_prio: DEFAULT_MAX_PRIO,
+    name: [0; 16],
     caps: [Cap::NONE; MAX_CAPS],
     maps: [MAP_NONE; MAX_MAPS],
 };
 
 static PROCS: Global<[Process; MAX_PROCS]> = Global::new([PROC_NEW; MAX_PROCS]);
+
+/// Публичная запись о процессе для `ps`/`fastfetch` (wire-формат ядра — 32 байта).
+#[derive(Clone, Copy)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub parent: u32,
+    /// 1 — живой, 2 — zombie (ждёт wait родителя).
+    pub state: u32,
+    pub nthreads: u32,
+    pub name: [u8; 16],
+}
+
+impl ProcInfo {
+    pub const EMPTY: ProcInfo = ProcInfo {
+        pid: 0,
+        parent: 0,
+        state: 0,
+        nthreads: 0,
+        name: [0; 16],
+    };
+}
+
+/// Снимок таблицы процессов. Возвращает число заполненных записей.
+pub fn list_procs(out: &mut [ProcInfo]) -> usize {
+    let _g = IrqGuard::new();
+    let ps = PROCS.get();
+    let mut n = 0usize;
+    for i in 0..MAX_PROCS {
+        if n == out.len() {
+            break;
+        }
+        if ps[i].used {
+            out[n] = ProcInfo {
+                pid: (i + 1) as u32,
+                parent: ps[i].parent as u32,
+                state: if ps[i].alive { 1 } else { 2 },
+                nthreads: ps[i].nthreads as u32,
+                name: ps[i].name,
+            };
+            n += 1;
+        }
+    }
+    n
+}
 
 extern "C" {
     fn enter_user(entry: usize, sp: usize, a0: u64, a1: u64) -> !;
@@ -225,11 +272,14 @@ fn spawn_impl(
         let i = (0..MAX_PROCS)
             .find(|&i| !ps[i].used || (!ps[i].alive && ps[i].parent == 0))?;
         // alive=true сразу: иначе параллельный spawn увидит слот свободным и займёт его.
+        let mut pname = [0u8; 16];
+        pname[..nlen].copy_from_slice(&n[..nlen]);
         ps[i] = Process {
             used: true,
             alive: true,
             parent: parent.min(u8::MAX as usize) as u8,
             max_prio: max_prio.min(sched::PRIO_MAX),
+            name: pname,
             ..PROC_NEW
         };
         i
@@ -448,7 +498,12 @@ pub fn map_remove(pid: usize, va: usize) -> Option<MapRec> {
 /// Освобождает ресурсы процесса: отзывает чужие capabilities на его объекты, выпускает свои capability,
 /// отображения, адресное пространство со всеми страницами.
 fn reap(pid: usize, code: u64) {
-    mmu::switch_ttbr0(mmu::kernel_root(), 0); // дальше работаем в адресном пространстве ядра
+    // При выходе самого процесса убираем его корень из TTBR0 текущего CPU.
+    // При kill другого процесса корень вызывающего трогать нельзя: syscall
+    // вернётся в его адресное пространство.
+    if sched::current_pid() == pid {
+        mmu::switch_ttbr0(mmu::kernel_root(), 0);
+    }
 
     // 1. Отзываем capabilities ВСЕХ процессов на объекты, принадлежащие этому процессу.
     revoke_caps_for_owner(pid);
@@ -474,6 +529,7 @@ fn reap(pid: usize, code: u64) {
         let p = &mut g[pid - 1];
         let parent = p.parent;
         let max_prio = p.max_prio;
+        let pname = p.name;
         if parent != 0 {
             // Zombie: код завершения ждёт родителя (wait/waitpid).
             *p = Process {
@@ -482,6 +538,7 @@ fn reap(pid: usize, code: u64) {
                 parent,
                 exit_code: code,
                 max_prio,
+                name: pname,
                 ..PROC_NEW
             };
         } else {
@@ -527,6 +584,45 @@ pub fn kill_process(pid: usize, code: u64) -> ! {
     ipc::cleanup_process(pid);
     reap(pid, code);
     sched::thread_exit()
+}
+
+/// Завершает другой процесс (не текущий) по запросу sys_kill.
+/// Возвращает false, если процесса нет, он уже мёртв или содержит текущий поток.
+pub fn kill_other(pid: usize, code: u64) -> bool {
+    if pid == 0 || pid > MAX_PROCS {
+        return false;
+    }
+    let me = sched::current_tid();
+    {
+        let _g = IrqGuard::new();
+        let ps = PROCS.get();
+        let p = &ps[pid - 1];
+        if !p.used || !p.alive || pid == 1 {
+            return false;
+        }
+    }
+    // Нельзя «убить» процесс, в котором выполняется сам вызывающий поток.
+    let mask = sched::threads_mask(pid);
+    if mask == 0 || mask & (1u64 << me) != 0 {
+        return false;
+    }
+    let mut others = [0usize; sched::MAX_THREADS];
+    let mut n = 0;
+    for tid in sched::IDLE_THREADS..sched::MAX_THREADS {
+        if mask & (1 << tid) != 0 {
+            others[n] = tid;
+            n += 1;
+            sched::kill_thread(tid);
+        }
+    }
+    for &tid in &others[..n] {
+        sched::wait_thread_dead(tid);
+        ipc::cleanup_thread(tid);
+        sched::release_thread(tid);
+    }
+    ipc::cleanup_process(pid);
+    reap(pid, code);
+    true
 }
 
 /// Завершает только текущий поток процесса. Если он был последним — завершается весь процесс.

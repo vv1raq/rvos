@@ -130,7 +130,7 @@ Fatal setup errors (invalid DTB, no RAM, no GICv3 node, `CNTFRQ_EL0 == 0`) are l
 
 When both consoles are present, output goes to both (under QEMU this exercises the GENI path too). `emergency_write` bypasses the console lock and is used by the exception and panic handlers.
 
-- **Framebuffer** (QEMU `virt`, `make run-gui`): the `ramfb` device is configured through fw_cfg DMA (`src/fwcfg.rs`); console output is mirrored into a 1024×768 XRGB8888 surface (`src/fb.rs`) using an 8×16 Terminus bitmap font (`src/font8x16.rs`). ANSI CSI `2J`/`H` are handled, so the shell's `clear` works. A `virtio-keyboard-device` is decoded by `src/virtio_input.rs` (US layout, Shift and CapsLock) and fed into the same read path as the UART. Without `-device ramfb` the framebuffer stays disabled and nothing changes.
+- **Framebuffer** (QEMU `virt`, `make run-gui`): the `ramfb` device is configured through fw_cfg DMA (`src/fwcfg.rs`); console output is mirrored into a 1024×768 XRGB8888 surface (`src/fb.rs`) using an 8×16 Terminus bitmap font (`src/font8x16.rs`). ANSI CSI `2J`/`H`/`K` and SGR colours (`m`, 16-colour foreground/background, bold, inverse) are handled, so the shell's coloured prompt, `ls` highlighting and `clear` all work in the window. A `virtio-keyboard-device` is decoded by `src/virtio_input.rs` (US layout, Shift and CapsLock) and fed into the same read path as the UART. Without `-device ramfb` the framebuffer stays disabled and nothing changes.
 
 Input comes from the PL011 UART and, under QEMU with a virtio keyboard, from that keyboard; there is still no keyboard input on the phone.
 

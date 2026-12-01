@@ -129,7 +129,7 @@ ELF ядра — `target/aarch64-unknown-none-softfloat/release/mk` (крейт 
 
 Если присутствуют обе консоли, вывод идёт в обе (под QEMU это заодно проверяет путь GENI). `emergency_write` обходит блокировку консоли и используется обработчиками исключений и panic.
 
-- **Framebuffer** (QEMU `virt`, `make run-gui`): устройство `ramfb` настраивается через fw_cfg DMA (`src/fwcfg.rs`); вывод консоли дублируется в линейный XRGB8888-буфер 1024×768 (`src/fb.rs`) растровым шрифтом Terminus 8×16 (`src/font8x16.rs`). Обрабатываются ANSI CSI `2J`/`H`, поэтому `clear` в шелле работает. `virtio-keyboard-device` декодируется в `src/virtio_input.rs` (раскладка US, Shift и CapsLock) и попадает в тот же путь чтения, что и UART. Без `-device ramfb` framebuffer выключен и ничего не меняется.
+- **Framebuffer** (QEMU `virt`, `make run-gui`): устройство `ramfb` настраивается через fw_cfg DMA (`src/fwcfg.rs`); вывод консоли дублируется в линейный XRGB8888-буфер 1024×768 (`src/fb.rs`) растровым шрифтом Terminus 8×16 (`src/font8x16.rs`). Обрабатываются ANSI CSI `2J`/`H`/`K` и SGR-цвета (`m`: 16 цветов текста и фона, bold, inverse), поэтому цветной prompt, подсветка `ls` и `clear` работают и в окне. `virtio-keyboard-device` декодируется в `src/virtio_input.rs` (раскладка US, Shift и CapsLock) и попадает в тот же путь чтения, что и UART. Без `-device ramfb` framebuffer выключен и ничего не меняется.
 
 Ввод идёт с PL011 UART и — под QEMU с virtio-клавиатурой — с неё; на телефоне ввода с клавиатуры по-прежнему нет.
 

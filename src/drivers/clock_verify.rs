@@ -73,6 +73,12 @@ pub fn ensure_clk_enabled(clk_id: u32) -> Result<(), DriverError> {
 
 /// Проверить и включить все критические такты
 pub fn verify_clock_tree() -> Result<(), DriverError> {
+    // Без пробнутого GCC чтение/запись регистров тактов невозможно; раньше
+    // `clk_enable_by_id` паниковал («GCC not mapped»). UFS probe в таком
+    // случае просто продолжает работу (сбои тактов не фатальны).
+    if GCC_BASE.lock().is_none() {
+        return Err(DriverError::NotReady);
+    }
     kprintln!("clock: verifying clock tree...");
     
     // UFS clocks

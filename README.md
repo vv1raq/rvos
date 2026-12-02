@@ -237,15 +237,15 @@ The kernel finds the ramdisk through `/chosen` (`linux,initrd-start` and `linux,
 
 ### Operating modes
 
-- **Takeover (default):** if the bootloader has already brought UFS up (`HCE = 1`, `HCS.DP = 1`), the kernel does not touch the PHY, `HCE` or the link. It stops any request lists left by the bootloader and installs its own. This is the main path for `fastboot boot`.
+- **Takeover (used once `UFS_DRY_RUN` is off):** if the bootloader has already brought UFS up (`HCE = 1`, `HCS.DP = 1`), the kernel does not touch the PHY, `HCE` or the link. It stops any request lists left by the bootloader and installs its own. This is the main path for `fastboot boot`.
 - **Full init (fallback, `FORCE_FULL_INIT = true` or controller not up):** PHY init, `HCE` cycle, `DME_LINKSTARTUP` (3 attempts). The PHY sequence is a minimal, unverified register sequence; real QMP v4 tables from Linux (`phy-qcom-qmp-ufs`) are needed, so this path will most likely not work on real hardware yet.
 
 All UFSHCI structures (UTRD, UPIU, PRDT) were written against UFSHCI 3.0 and Linux `ufshci.h`/`ufs.h` from memory and have not been tested on a device.
 
 ### Diagnostics and safety
 
-- Before takeover the driver prints the controller state: `ufs: pre-takeover HCE=1 DP=1 UCRDY=1 IS=0x00000000 ...`; after stopping the bootloader lists it prints a `post-lists-stop` line.
-- `UFS_DRY_RUN = true` stops foreign request lists, does not install the kernel's own, prints `ufs: dry-run takeover done, HC left as-is` and returns from probe with `READY = false`.
+- With `UFS_DRY_RUN = false`, before takeover the driver prints the controller state: `ufs: pre-takeover HCE=1 DP=1 UCRDY=1 IS=0x00000000 ...`; after stopping the bootloader lists it prints a `post-lists-stop` line.
+- `UFS_DRY_RUN = true` (default for the first hardware stage) is a read-only probe: it reads `HCE`, `HCS.DP`, `HCS.UCRDY` and `IS`, prints `ufs: dry-run HCE=1 DP=1 UCRDY=1 IS=0x...`, writes nothing to the controller (no request lists, no `HCE`/link changes) and returns from probe with `READY = false`, so the initramfs comes from the DTB. On QEMU, which has no UFSHCI, a synthetic check feeds a fake register page through the same read path and prints `ufs: dry-run selftest OK, fake HC unchanged`.
 - Every UFSHCI operation has a watchdog (`HC_OP_TIMEOUT_US = 100 ms`: doorbell, UIC command, `NOP OUT`, `fDeviceInit`). If the controller hangs the driver returns `DriverError::Timeout` and logs `ufs: timeout waiting for <op>, IS=0x... HCE=... HCS=...` instead of blocking forever.
 - `UFS_SIMULATE_HANG = true` emulates an unresponsive controller: every wait runs to its timeout, the driver returns `Timeout` and boot continues. For hardware-free verification a synthetic check runs at driver registration and prints `ufs: timeout selftest OK, continuing boot`.
 - On `OCS != 0`, a fatal error or a timeout the driver hex-dumps the UTRD, Command UPIU and Response UPIU, so both the command and the device response are visible in the log.
@@ -255,7 +255,7 @@ All UFSHCI structures (UTRD, UPIU, PRDT) were written against UFSHCI 3.0 and Lin
 1. Map the HC resource (and the PHY, defaulting to `0x4807000`); the driver matches `qcom,ufshc` and `qcom,ufs-qcom`.
 2. Enable the `core`, `bus` and `phy` clocks through the SM6375 GCC driver (failures are non-fatal, the bootloader may have enabled them), then verify the clock tree.
 3. Request SMMU bypass for the controller's stream ID, before any DMA.
-4. Takeover or full init (see above), then hand the controller the kernel's own request lists.
+4. If `UFS_DRY_RUN` is on, print `ufs: dry-run ...` and return here without writing to the controller. Otherwise: takeover or full init (see above), then hand the controller the kernel's own request lists.
 5. In takeover mode, if `TEST UNIT READY` on LUN 0 already succeeds, device init is skipped. Otherwise: `NOP OUT`, set `fDeviceInit` and wait for it to clear, then `TEST UNIT READY`.
 6. `READ CAPACITY(10)` gives the block count and block size.
 7. `ufs: probe ok`, then `gpt_init()` runs.

@@ -248,6 +248,12 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     // Пробирование драйверов: GCC -> SPMI -> PMIC -> UART -> UFS
     platform::platform_drivers_init();
 
+    // UFS dry-run без железа: QEMU virt не эмулирует UFSHCI, поэтому читаем
+    // фейковую страницу регистров тем же кодом и проверяем, что она не
+    // изменилась. На реальном узле UFS тест пропускается (состояние печатает
+    // сам probe).
+    crate::drivers::ufs::dry_run_selftest();
+
     // ---- virtio-blk + ext2 ----
     // Монтируем ext2 поверх первого найденного virtio-blk (polling, v1/v2).
     // virtio_blk::init сканирует FDT-узлы virtio-mmio и инициализирует устройство.

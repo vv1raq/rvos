@@ -24,10 +24,17 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 /// Принудительно делать полный init (HCE + PHY + link startup), даже если
 /// загрузчик уже поднял контроллер.
 const FORCE_FULL_INIT: bool = false;
-/// Безопасный сухой прогон takeover: остановить чужие request lists, не
-/// устанавливая свои, залогировать состояние и выйти из probe.
-/// Полезно на железе: показывает, что контроллер оставлен в целости.
-const UFS_DRY_RUN: bool = false;
+/// Безопасный сухой прогон takeover: только прочитать HCE/HCS/IS и выйти из
+/// probe, ничего не записывая в контроллер. На первом этапе включён по
+/// умолчанию: ядро убеждается, что состояние после загрузчика читается и не
+/// портится, а списки запросов остаются чужими (свои не ставим).
+const UFS_DRY_RUN: bool = true;
+/// Runtime-копия `UFS_DRY_RUN`. Отдельный атомик нужен, чтобы при включённой
+/// константе компилятор не считал остаток `ufs_probe` недостижимым.
+static DRY_RUN: AtomicBool = AtomicBool::new(UFS_DRY_RUN);
+/// Узел UFS встретился в DTB (даже если probe отложен/не удался). Нужен, чтобы
+/// синтетический тест dry-run не подменял реальный контроллер фейковым.
+static DEVICE_SEEN: AtomicBool = AtomicBool::new(false);
 /// Искусственно изобразить зависший контроллер: любое ожидание UFSHCI
 /// дожидается своего таймаута и возвращает `DriverError::Timeout`.
 /// Используется для проверки watchdog-а и того, что загрузка продолжается.
@@ -260,6 +267,24 @@ fn log_hc_state(tag: &str) {
         (hcs & HCS_UTMRLRDY != 0) as u8,
         hcs
     );
+}
+
+/// Читает HCE/HCS/IS по заданной базе и печатает строку dry-run. Только
+/// чтения: ни одной записи в регистры контроллера не делается.
+/// Формат рассчитан на grep: `ufs: dry-run HCE=1 DP=1 UCRDY=1 IS=0x00001234`.
+fn log_dry_run_at(base: usize) {
+    unsafe {
+        let hce = core::ptr::read_volatile((base + REG_HCE) as *const u32) & 1;
+        let hcs = core::ptr::read_volatile((base + REG_HCS) as *const u32);
+        let is = core::ptr::read_volatile((base + REG_IS) as *const u32);
+        kprintln!(
+            "ufs: dry-run HCE={} DP={} UCRDY={} IS={:#010x}",
+            hce,
+            (hcs & HCS_DP != 0) as u8,
+            (hcs & HCS_UCRDY != 0) as u8,
+            is
+        );
+    }
 }
 
 /// Hex-дамп DMA-буфера по физическому адресу: по 16 байт в строке.
@@ -619,6 +644,7 @@ fn read_capacity(d: &mut Dma, lun: u8) -> Result<(u64, u32), DriverError> {
 // ---- Probe ----
 
 fn ufs_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
+    DEVICE_SEEN.store(true, Ordering::Release);
     // GCC (такты) и SMMU (bypass SID) должны быть пробнуты раньше UFS. Порядок probe
     // идёт по узлам DTB, а не по регистрации драйверов, поэтому при необходимости откладываемся
     // (до PROBED.swap, иначе повторный probe вернул бы AlreadyExists).
@@ -652,6 +678,16 @@ fn ufs_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
         kprintln!("ufs: clock tree verify failed");
     }
 
+    // Dry-run: только чтение HCE/HCS/IS, ни одной записи в HC и никаких
+    // request lists. Такты включены выше (это GCC, не контроллер): на железе
+    // без них чтение регистров UFS может подвесить шину. READY остаётся false,
+    // поэтому initramfs грузится из DTB.
+    if DRY_RUN.load(Ordering::Acquire) {
+        log_dry_run_at(hc_base);
+        kprintln!("ufs: dry-run takeover done, HC left as-is");
+        return Ok(());
+    }
+
     crate::drivers::vibro::indicate(crate::drivers::vibro::BootStage::UfsInit);
 
     // SMMU bypass для нашего SID — до любых DMA-запросов.
@@ -665,12 +701,6 @@ fn ufs_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
         kprintln!("ufs: HC already up (HCE=1, DP=1), taking over");
         lists_stop()?;
         log_hc_state("post-lists-stop");
-        if UFS_DRY_RUN {
-            // Сухой прогон: чужие списки остановлены, свои не ставим,
-            // контроллер и линк не трогаем. READY остаётся false.
-            kprintln!("ufs: dry-run takeover done, HC left as-is");
-            return Ok(());
-        }
     } else {
         kprintln!("ufs: full HC init");
         full_init()?;
@@ -727,6 +757,44 @@ pub fn simulate_hang_selftest() {
     match wait_hc("simulated doorbell", HC_OP_TIMEOUT_US, || false) {
         Err(DriverError::Timeout) => kprintln!("ufs: timeout selftest OK, continuing boot"),
         other => kprintln!("ufs: timeout selftest FAILED: {:?}", other),
+    }
+}
+
+/// Страница-«контроллер» для проверки dry-run без железа: QEMU virt не
+/// эмулирует UFSHCI. Регистры лежат по тем же смещениям, что и у реального HC.
+static FAKE_HC: SpinLock<[u32; 1024]> = SpinLock::new([0; 1024]);
+
+/// Синтетическая проверка dry-run (QEMU с «фейковым» HC): читает регистры тем
+/// же кодом, что и реальный probe, и убеждается, что ни один не изменился.
+/// Вызывается после `platform_drivers_init`: если реальный узел UFS есть, тест
+/// пропускается и состояние печатает сам probe.
+pub fn dry_run_selftest() {
+    if !DRY_RUN.load(Ordering::Acquire) {
+        return;
+    }
+    if DEVICE_SEEN.load(Ordering::Acquire) || HC_BASE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let mut g = FAKE_HC.lock();
+    for v in g.iter_mut() {
+        *v = 0;
+    }
+    g[REG_HCE / 4] = 1;
+    g[REG_HCS / 4] = HCS_DP | HCS_UCRDY | HCS_UTRLRDY | HCS_UTMRLRDY;
+    g[REG_IS / 4] = 0x1234;
+    let base = g.as_ptr() as usize;
+    kprintln!("ufs: dry-run selftest: fake HC at {:#x}", base);
+    log_dry_run_at(base);
+    let unchanged = g[REG_HCE / 4] == 1
+        && g[REG_HCS / 4] == (HCS_DP | HCS_UCRDY | HCS_UTRLRDY | HCS_UTMRLRDY)
+        && g[REG_IS / 4] == 0x1234
+        && g.iter().enumerate().all(|(i, &v)| {
+            i == REG_HCE / 4 || i == REG_HCS / 4 || i == REG_IS / 4 || v == 0
+        });
+    if unchanged {
+        kprintln!("ufs: dry-run selftest OK, fake HC unchanged");
+    } else {
+        kprintln!("ufs: dry-run selftest FAILED: registers modified");
     }
 }
 

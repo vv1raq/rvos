@@ -38,6 +38,10 @@ pub mod clk_id {
     pub const UART_AHBS: u32 = 0x8E;     // ahbs
     pub const UART_AHB: u32 = 0x8F;      // ahb
     
+    // GPU clocks (Adreno 619 on SM6375)
+    pub const GPU_CX: u32 = 0x1000;      // gpu_cx_clk
+    pub const GPU_GX: u32 = 0x1001;      // gpu_gx_clk
+    
     // GCC clocks
     pub const GCC_TCXO: u32 = 0x00;      // bi_tcxo
     pub const GCC_TCXO_AO: u32 = 0x01;   // bi_tcxo_ao
@@ -87,6 +91,11 @@ pub fn verify_clock_tree() -> Result<(), DriverError> {
         clk_id::UFS_UNIPRO, clk_id::UFS_CORE_ICE,
         clk_id::UFS_REF, clk_id::UFS_TX_L0, clk_id::UFS_RX_L0,
     ] {
+        ensure_clk_enabled(id)?;
+    }
+    
+    // GPU clocks (Adreno 619)
+    for &id in &[clk_id::GPU_CX, clk_id::GPU_GX] {
         ensure_clk_enabled(id)?;
     }
     

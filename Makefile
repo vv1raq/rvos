@@ -14,7 +14,7 @@ INITRD  := initramfs.cpio
 EXT2    := ext2.img
 
 MACH    := virt,gic-version=3
-QEMU    := qemu-system-aarch64 -cpu max -m 512M -smp 4 -serial stdio -initrd $(INITRD) -kernel $(BIN) -drive if=none,file=$(EXT2),format=raw,cache=writethrough,id=hd0 -device virtio-blk-device,drive=hd0
+QEMU    := qemu-system-aarch64 -cpu max -m 512M -smp 8 -serial stdio -initrd $(INITRD) -kernel $(BIN) -drive if=none,file=$(EXT2),format=raw,cache=writethrough,id=hd0 -device virtio-blk-device,drive=hd0
 
 # Пустой ext2-том для virtio-blk (нужен e2fsprogs). Том не пересоздаётся, пока
 # файл существует: данные, записанные ядром, сохраняются между запусками.

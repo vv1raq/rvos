@@ -44,7 +44,7 @@ mod reg {
 
 // Часто встречающиеся clock IDs (см. Linux gcc-sm6375.h)
 #[allow(dead_code)]
-mod clk_id {
+pub mod clk_id {
     // GPU clocks
     pub const GPU_CX: u32 = 0x1000;
     pub const GPU_GX: u32 = 0x1001;

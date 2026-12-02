@@ -24,6 +24,20 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 /// Принудительно делать полный init (HCE + PHY + link startup), даже если
 /// загрузчик уже поднял контроллер.
 const FORCE_FULL_INIT: bool = false;
+/// Безопасный сухой прогон takeover: остановить чужие request lists, не
+/// устанавливая свои, залогировать состояние и выйти из probe.
+/// Полезно на железе: показывает, что контроллер оставлен в целости.
+const UFS_DRY_RUN: bool = false;
+/// Искусственно изобразить зависший контроллер: любое ожидание UFSHCI
+/// дожидается своего таймаута и возвращает `DriverError::Timeout`.
+/// Используется для проверки watchdog-а и того, что загрузка продолжается.
+const UFS_SIMULATE_HANG: bool = false;
+/// Watchdog одной операции UFSHCI (doorbell, UIC-команда, NOP OUT,
+/// fDeviceInit), мкс. По истечении драйвер возвращает `DriverError::Timeout`,
+/// а не зависает навсегда.
+const HC_OP_TIMEOUT_US: u64 = 100_000;
+/// Таймаут запроса чтения/записи SCSI: сам перенос данных может быть долгим.
+const SCSI_TIMEOUT_US: u64 = 2_000_000;
 /// LUN, с которого читаем данные (GPT и т.п.).
 const DEFAULT_LUN: u8 = 0;
 const PHY_BASE_DEFAULT: usize = 0x4807000;
@@ -101,8 +115,6 @@ const UCD_RSP_OFF: usize = 512;
 const UCD_RSP_LEN: usize = 512;
 const UCD_PRDT_OFF: usize = 1024;
 const DATA_BUF_SIZE: usize = 16 * 1024;
-
-const SCSI_TIMEOUT_US: u64 = 2_000_000;
 
 /// UTP Transfer Request Descriptor: 8 dword (32 байта).
 #[repr(C)]
@@ -213,6 +225,64 @@ fn wait_for<F: Fn() -> bool>(timeout_us: u64, cond: F) -> bool {
     }
 }
 
+/// Watchdog-обёртка над `wait_for`: при истечении таймаута печатает состояние
+/// контроллера и возвращает `DriverError::Timeout` вместо бесконечного ожидания.
+/// При `UFS_SIMULATE_HANG` условие игнорируется и ожидание честно истекает.
+fn wait_hc<F: Fn() -> bool>(op: &str, timeout_us: u64, cond: F) -> Result<(), DriverError> {
+    let ok = if UFS_SIMULATE_HANG {
+        wait_for(timeout_us, || false)
+    } else {
+        wait_for(timeout_us, cond)
+    };
+    if ok {
+        return Ok(());
+    }
+    kprintln!(
+        "ufs: timeout waiting for {}, IS={:#010x} HCE={} HCS={:#010x}",
+        op, rd(REG_IS), rd(REG_HCE) & 1, rd(REG_HCS)
+    );
+    Err(DriverError::Timeout)
+}
+
+/// Печатает ключевые регистры HC. Формат рассчитан на grep в логе железа:
+/// `ufs: pre-takeover HCE=1 DP=1 UCRDY=1 IS=0x00000000`.
+fn log_hc_state(tag: &str) {
+    let hce = rd(REG_HCE) & 1;
+    let hcs = rd(REG_HCS);
+    kprintln!(
+        "ufs: {} HCE={} DP={} UCRDY={} IS={:#010x} UTRLRDY={} UTMRLRDY={} HCS={:#010x}",
+        tag,
+        hce,
+        (hcs & HCS_DP != 0) as u8,
+        (hcs & HCS_UCRDY != 0) as u8,
+        rd(REG_IS),
+        (hcs & HCS_UTRLRDY != 0) as u8,
+        (hcs & HCS_UTMRLRDY != 0) as u8,
+        hcs
+    );
+}
+
+/// Hex-дамп DMA-буфера по физическому адресу: по 16 байт в строке.
+/// Нужен для отладки OCS != 0 — видно и команду, и ответ устройства.
+fn hex_dump(label: &str, addr: usize, len: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    kprintln!("ufs: {} dump ({} bytes @ {:#x}):", label, len, addr);
+    let mut off = 0usize;
+    while off < len {
+        let n = core::cmp::min(16, len - off);
+        let mut line = [0u8; 16 * 3];
+        for i in 0..n {
+            let b = unsafe { core::ptr::read_volatile((addr + off + i) as *const u8) };
+            line[i * 3] = HEX[(b >> 4) as usize];
+            line[i * 3 + 1] = HEX[(b & 0x0F) as usize];
+            line[i * 3 + 2] = b' ';
+        }
+        let s = core::str::from_utf8(&line[..n * 3]).unwrap_or("?");
+        kprintln!("  {:04x}: {}", off, s);
+        off += n;
+    }
+}
+
 /// Clean+invalidate по VA для DMA-буферов (ядро замаплено Normal WB).
 fn dcache_flush(addr: usize, len: usize) {
     if len == 0 {
@@ -235,17 +305,13 @@ fn dcache_flush(addr: usize, len: usize) {
 
 fn uic_cmd(cmd: u32, a1: u32, a2: u32, a3: u32) -> Result<u32, DriverError> {
     // UCRDY = 1 — контроллер готов принять UIC-команду.
-    if !wait_for(1_000_000, || rd(REG_HCS) & HCS_UCRDY != 0) {
-        return Err(DriverError::Busy);
-    }
+    wait_hc("UCRDY", 1_000_000, || rd(REG_HCS) & HCS_UCRDY != 0)?;
     wr(REG_IS, IS_UCCS);
     wr(REG_UCMDARG1, a1);
     wr(REG_UCMDARG2, a2);
     wr(REG_UCMDARG3, a3);
     wr(REG_UICCMD, cmd);
-    if !wait_for(500_000, || rd(REG_IS) & IS_UCCS != 0) {
-        return Err(DriverError::Timeout);
-    }
+    wait_hc("UIC command completion", HC_OP_TIMEOUT_US, || rd(REG_IS) & IS_UCCS != 0)?;
     wr(REG_IS, IS_UCCS);
     // Код результата — младший байт UCMDARG2, 0 = успех.
     if rd(REG_UCMDARG2) & 0xFF != 0 {
@@ -280,27 +346,24 @@ fn hc_is_up() -> bool {
 }
 
 /// Останавливает списки запросов, оставшиеся от загрузчика.
-fn lists_stop() {
-    if !wait_for(100_000, || rd(REG_UTRLDBR) == 0) {
+fn lists_stop() -> Result<(), DriverError> {
+    if wait_hc("doorbell idle", HC_OP_TIMEOUT_US, || rd(REG_UTRLDBR) == 0).is_err() {
         kprintln!("ufs: doorbell busy ({:#x}), clearing", rd(REG_UTRLDBR));
         wr(REG_UTRLCLR, 0); // 0 в бите = очистить слот
-        let _ = wait_for(100_000, || rd(REG_UTRLDBR) == 0);
+        wait_hc("doorbell clear", HC_OP_TIMEOUT_US, || rd(REG_UTRLDBR) == 0)?;
     }
     wr(REG_UTRLRSR, 0);
     wr(REG_UTMRLRSR, 0);
+    Ok(())
 }
 
 fn hce_cycle() -> Result<(), DriverError> {
     wr(REG_HCE, 0);
-    if !wait_for(10_000, || rd(REG_HCE) & 1 == 0) {
-        return Err(DriverError::Timeout);
-    }
+    wait_hc("HCE disable", 10_000, || rd(REG_HCE) & 1 == 0)?;
     udelay(1_000);
     wr(REG_HCE, 1);
     udelay(100);
-    if !wait_for(50_000, || rd(REG_HCE) & 1 != 0) {
-        return Err(DriverError::Timeout);
-    }
+    wait_hc("HCE enable", 50_000, || rd(REG_HCE) & 1 != 0)?;
     wr(REG_IE, IE_MASK);
     Ok(())
 }
@@ -347,7 +410,7 @@ fn make_operational(d: &Dma) -> Result<(), DriverError> {
     wr(REG_UTMRLBAU, (utmrl >> 32) as u32);
 
     let both = HCS_UTRLRDY | HCS_UTMRLRDY;
-    if !wait_for(100_000, || (rd(REG_HCS) & both) == both) {
+    if wait_hc("request lists ready", HC_OP_TIMEOUT_US, || (rd(REG_HCS) & both) == both).is_err() {
         kprintln!("ufs: warning: lists not ready, HCS={:#x}", rd(REG_HCS));
     }
     wr(REG_UTMRLRSR, 1);
@@ -416,8 +479,10 @@ fn exec(
 
     wr(REG_IS, IS_UTRCS);
     wr(REG_UTRLDBR, 1);
-    if !wait_for(timeout_us, || rd(REG_UTRLDBR) & 1 == 0) {
+    if wait_hc("doorbell completion", timeout_us, || rd(REG_UTRLDBR) & 1 == 0).is_err() {
         wr(REG_UTRLCLR, !1u32); // 0 в бите 0 = очистить слот 0
+        hex_dump("UTRD", d.utrl.as_ptr() as usize, 32);
+        hex_dump("command UPIU", d.ucd.cmd.as_ptr() as usize, 32);
         return Err(DriverError::Timeout);
     }
 
@@ -425,6 +490,8 @@ fn exec(
     wr(REG_IS, is_val & IS_UTRCS);
     if is_val & IS_FATAL != 0 {
         kprintln!("ufs: fatal error, IS={:#x}", is_val);
+        hex_dump("UTRD", d.utrl.as_ptr() as usize, 32);
+        hex_dump("command UPIU", d.ucd.cmd.as_ptr() as usize, 32);
         return Err(DriverError::IoError);
     }
 
@@ -436,7 +503,10 @@ fn exec(
     }
     let ocs = unsafe { core::ptr::read_volatile(&d.utrl[0].dw[2]) } & 0xFF;
     if ocs != 0 {
-        kprintln!("ufs: request failed, OCS={:#x}", ocs);
+        kprintln!("ufs: request failed, OCS={:#x}, IS={:#010x}", ocs, rd(REG_IS));
+        hex_dump("UTRD", d.utrl.as_ptr() as usize, 32);
+        hex_dump("command UPIU", d.ucd.cmd.as_ptr() as usize, 32);
+        hex_dump("response UPIU", d.ucd.rsp.as_ptr() as usize, 32);
         return Err(DriverError::IoError);
     }
     Ok(())
@@ -470,7 +540,7 @@ fn scsi_cmd(d: &mut Dma, lun: u8, cdb: &[u8], dir: Dir, data_len: usize) -> Resu
 fn nop_out(d: &mut Dma) -> Result<(), DriverError> {
     d.ucd.cmd[UCD_CMD_OFF..UCD_CMD_OFF + 32].fill(0);
     d.ucd.cmd[0] = UPIU_NOP_OUT;
-    exec(d, CT_DEV_MANAGE, Dir::None, 0, 100_000)?;
+    exec(d, CT_DEV_MANAGE, Dir::None, 0, HC_OP_TIMEOUT_US)?;
     if rsp(d, 0) & 0x3F != UPIU_NOP_IN {
         return Err(DriverError::IoError);
     }
@@ -484,7 +554,7 @@ fn query_flag(d: &mut Dma, func: u8, opcode: u8, idn: u8) -> Result<u8, DriverEr
     d.ucd.cmd[5] = func;
     d.ucd.cmd[12] = opcode;
     d.ucd.cmd[13] = idn;
-    exec(d, CT_DEV_MANAGE, Dir::None, 0, 1_500_000)?;
+    exec(d, CT_DEV_MANAGE, Dir::None, 0, HC_OP_TIMEOUT_US)?;
     if rsp(d, 0) & 0x3F != UPIU_QUERY_RSP || rsp(d, 6) != 0 {
         return Err(DriverError::IoError);
     }
@@ -506,14 +576,19 @@ fn dev_init(d: &mut Dma) -> Result<(), DriverError> {
         return Err(DriverError::Timeout);
     }
     query_flag(d, QUERY_WRITE_REQ, QUERY_OP_SET_FLAG, QUERY_IDN_FDEVICEINIT)?;
-    for _ in 0..300 {
+    // Watchdog: fDeviceInit должен сброситься за HC_OP_TIMEOUT_US, иначе ошибка.
+    let limit = HC_OP_TIMEOUT_US * counter_hz() / 1_000_000 + 1;
+    let start = timer::counter();
+    loop {
         if query_flag(d, QUERY_READ_REQ, QUERY_OP_READ_FLAG, QUERY_IDN_FDEVICEINIT)? == 0 {
             return Ok(());
         }
+        if timer::counter().wrapping_sub(start) > limit {
+            kprintln!("ufs: fDeviceInit did not clear within {} us", HC_OP_TIMEOUT_US);
+            return Err(DriverError::Timeout);
+        }
         udelay(5_000);
     }
-    kprintln!("ufs: fDeviceInit did not clear");
-    Err(DriverError::Timeout)
 }
 
 /// TEST UNIT READY с повторами (первый ответ может быть UNIT ATTENTION).
@@ -584,13 +659,22 @@ fn ufs_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
         let _ = crate::drivers::smmu::smmu_request_bypass(sid);
     }
 
+    log_hc_state("pre-takeover");
     let takeover = !FORCE_FULL_INIT && hc_is_up();
     if takeover {
         kprintln!("ufs: HC already up (HCE=1, DP=1), taking over");
-        lists_stop();
+        lists_stop()?;
+        log_hc_state("post-lists-stop");
+        if UFS_DRY_RUN {
+            // Сухой прогон: чужие списки остановлены, свои не ставим,
+            // контроллер и линк не трогаем. READY остаётся false.
+            kprintln!("ufs: dry-run takeover done, HC left as-is");
+            return Ok(());
+        }
     } else {
         kprintln!("ufs: full HC init");
         full_init()?;
+        log_hc_state("post-init");
     }
 
     {
@@ -631,6 +715,19 @@ static UFS_DRIVER: Driver = Driver {
 /// Регистрация драйвера (явный вызов вместо .init_array)
 pub fn register_driver() -> Result<(), DriverError> {
     platform::driver_register(&UFS_DRIVER)
+}
+
+/// Синтетическая проверка watchdog-а без железа (см. `UFS_SIMULATE_HANG`).
+/// Вызывается после инициализации консоли, поэтому строки лога видны.
+pub fn simulate_hang_selftest() {
+    if !UFS_SIMULATE_HANG {
+        return;
+    }
+    kprintln!("ufs: UFS_SIMULATE_HANG: simulating unresponsive controller");
+    match wait_hc("simulated doorbell", HC_OP_TIMEOUT_US, || false) {
+        Err(DriverError::Timeout) => kprintln!("ufs: timeout selftest OK, continuing boot"),
+        other => kprintln!("ufs: timeout selftest FAILED: {:?}", other),
+    }
 }
 
 // ---- Block device API ----

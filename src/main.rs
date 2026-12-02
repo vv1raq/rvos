@@ -140,6 +140,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         crate::fb::init();
     }
 
+    // Проверка watchdog-а UFS без железа (no-op, если UFS_SIMULATE_HANG = false).
+    crate::drivers::ufs::simulate_hang_selftest();
+
     kprintln!("mk: stage 8 boot");
     kprintln!("EL{}  MPIDR={:#x}", current_el(), mpidr());
     let Some(info) = info else {

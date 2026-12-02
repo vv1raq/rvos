@@ -240,6 +240,14 @@ ELF ядра — `target/aarch64-unknown-none-softfloat/release/mk` (крейт 
 
 Все структуры UFSHCI (UTRD, UPIU, PRDT) написаны под UFSHCI 3.0 и Linux `ufshci.h`/`ufs.h` по памяти и не тестировались на устройстве.
 
+### Диагностика и безопасность
+
+- Перед takeover печатается состояние контроллера: `ufs: pre-takeover HCE=1 DP=1 UCRDY=1 IS=0x00000000 ...`; после остановки списков — строка `post-lists-stop`.
+- `UFS_DRY_RUN = true` останавливает чужие request lists, не устанавливая свои, печатает `ufs: dry-run takeover done, HC left as-is` и выходит из probe (`READY` остаётся `false`).
+- Каждая операция UFSHCI ограничена watchdog-таймаутом `HC_OP_TIMEOUT_US = 100 мс` (doorbell, UIC-команда, `NOP OUT`, `fDeviceInit`). При зависании контроллера драйвер не висит, а возвращает `DriverError::Timeout` и печатает `ufs: timeout waiting for <op>, IS=0x... HCE=... HCS=...`.
+- `UFS_SIMULATE_HANG = true` изображает неотвечающий контроллер: каждое ожидание честно истекает, драйвер возвращает `Timeout`, а загрузка продолжается. Для проверки без железа при регистрации драйвера выполняется синтетический тест и печатается `ufs: timeout selftest OK, continuing boot`.
+- При `OCS != 0`, фатальной ошибке или таймауте печатается hex-дамп UTRD, Command UPIU и Response UPIU — видно байты команды и ответа устройства.
+
 ### Последовательность probe
 
 1. Маппинг ресурса HC (и PHY, по умолчанию `0x4807000`); драйвер соответствует `qcom,ufshc` и `qcom,ufs-qcom`.

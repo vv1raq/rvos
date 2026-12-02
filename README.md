@@ -242,6 +242,14 @@ The kernel finds the ramdisk through `/chosen` (`linux,initrd-start` and `linux,
 
 All UFSHCI structures (UTRD, UPIU, PRDT) were written against UFSHCI 3.0 and Linux `ufshci.h`/`ufs.h` from memory and have not been tested on a device.
 
+### Diagnostics and safety
+
+- Before takeover the driver prints the controller state: `ufs: pre-takeover HCE=1 DP=1 UCRDY=1 IS=0x00000000 ...`; after stopping the bootloader lists it prints a `post-lists-stop` line.
+- `UFS_DRY_RUN = true` stops foreign request lists, does not install the kernel's own, prints `ufs: dry-run takeover done, HC left as-is` and returns from probe with `READY = false`.
+- Every UFSHCI operation has a watchdog (`HC_OP_TIMEOUT_US = 100 ms`: doorbell, UIC command, `NOP OUT`, `fDeviceInit`). If the controller hangs the driver returns `DriverError::Timeout` and logs `ufs: timeout waiting for <op>, IS=0x... HCE=... HCS=...` instead of blocking forever.
+- `UFS_SIMULATE_HANG = true` emulates an unresponsive controller: every wait runs to its timeout, the driver returns `Timeout` and boot continues. For hardware-free verification a synthetic check runs at driver registration and prints `ufs: timeout selftest OK, continuing boot`.
+- On `OCS != 0`, a fatal error or a timeout the driver hex-dumps the UTRD, Command UPIU and Response UPIU, so both the command and the device response are visible in the log.
+
 ### Probe sequence
 
 1. Map the HC resource (and the PHY, defaulting to `0x4807000`); the driver matches `qcom,ufshc` and `qcom,ufs-qcom`.

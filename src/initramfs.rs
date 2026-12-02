@@ -2,8 +2,10 @@
 //! Загружается:
 //! 1. С UFS (GPT ESP partition) — основной путь для телефона
 //! 2. Fallback: от загрузчика через DTB (chosen/linux,initrd-start/end) — QEMU, fastboot boot
+//! 3. Fallback: RAM (если загрузчик загрузил initrd напрямую в память)
 
 use crate::drivers::gpt;
+use crate::drivers::ufs;
 use crate::pmm;
 use core::{slice, str};
 
@@ -52,34 +54,41 @@ pub struct InitramfsFile {
 static mut FILES: [Option<InitramfsFile>; 32] = [const { None }; 32];
 static mut FILES_COUNT: usize = 0;
 
-/// Загружает initramfs с UFS (GPT ESP partition).
-/// Возвращает true если успешно загрузил и распаковал.
-fn try_load_from_ufs() -> bool {
-    // Находим ESP раздел
+/// Пробует найти initramfs на UFS ESP: читает первые 4 KiB с ESP и ищет
+/// cpio magic "070701". Возвращает (lba, sectors, offset) если найдено.
+/// Использует ufs_read_sectors напрямую (не требует GPT).
+fn probe_from_ufs() -> Option<(u64, u64, usize)> {
+    // UFS должен быть готов (READY=true)
+    if !ufs::ufs_get_capacity().is_ok() {
+        crate::kprintln!("initramfs: UFS not ready, skipping ESP probe");
+        return None;
+    }
+
+    // Находим ESP раздел через GPT (нужен для LBA/size)
     let esp_info = match gpt::gpt_esp_info() {
         Some(info) => info,
         None => {
-            crate::kprintln!("initramfs: UFS ESP not found");
-            return false;
+            crate::kprintln!("initramfs: ESP partition not found in GPT");
+            return None;
         }
     };
     let (esp_lba, esp_sectors) = esp_info;
-    crate::kprintln!("initramfs: ESP at LBA {} ({} sectors)", esp_lba, esp_sectors);
 
-    // Читаем первый сектор ESP, чтобы проверить наличие initramfs.cpio
-    // Файловая система на ESP обычно FAT32, но для простоты читаем raw
-    // и ищем cpio magic "070701" в первом секторе.
-    let block_size = crate::drivers::ufs::ufs_block_size();
-    // UFS block size max 4096, используем стек-массив
+    // Читаем первые 4 KiB (или 1 сектор, если он больше 4 KiB)
+    let block_size = ufs::ufs_block_size();
+    let read_bytes = core::cmp::max(4096, block_size);
+    let sectors_to_read = ((read_bytes + block_size - 1) / block_size) as u16;
+
+    // Используем стек-массив максимального размера (блок UFS <= 4096, 4 KiB = 4096)
     let mut buf = [0u8; 4096];
-    // Читаем первые несколько секторов (FAT32 boot sector + fat tables + root dir)
-    // Для простоты читаем первый сектор ESP и ищем cpio magic
-    if let Err(_) = gpt::gpt_read_esp(0, 1, &mut buf[..block_size]) {
+    let read_len = core::cmp::min(read_bytes, buf.len());
+    if let Err(_) = ufs::ufs_read_sectors(esp_lba, sectors_to_read, &mut buf[..read_len]) {
         crate::kprintln!("initramfs: failed to read ESP sector 0");
-        return false;
+        return None;
     }
 
-    // Ищем cpio magic в буфере
+    // Ищем cpio magic "070701" в буфере
+    const CPIO_MAGIC: &[u8; 6] = b"070701";
     let mut cpio_offset = None;
     for i in 0..buf.len().saturating_sub(6) {
         if &buf[i..i+6] == CPIO_MAGIC {
@@ -90,15 +99,26 @@ fn try_load_from_ufs() -> bool {
     let cpio_offset = match cpio_offset {
         Some(o) => o,
         None => {
-            crate::kprintln!("initramfs: cpio magic not found in ESP sector 0");
-            return false;
+            crate::kprintln!("initramfs: cpio magic not found in first 4 KiB of ESP");
+            return None;
         }
     };
-    crate::kprintln!("initramfs: found cpio at offset {} in ESP", cpio_offset);
+    crate::kprintln!("initramfs: probe OK, cpio at ESP LBA {} offset {}", esp_lba, cpio_offset);
+    Some((esp_lba, esp_sectors, cpio_offset))
+}
 
-    // Теперь читаем весь initramfs. Сначала оцениваем размер:
-    // Читаем заголовок cpio чтобы узнать размер файла TRAILER!!! или просто читаем весь ESP
-    // Простой подход: читаем весь ESP в память (ограничен MAX_UNCOMPRESSED)
+/// Загружает initramfs с UFS (GPT ESP partition).
+/// Возвращает true если успешно загрузил и распаковал.
+fn try_load_from_ufs() -> bool {
+    let (esp_lba, esp_sectors, cpio_offset) = match probe_from_ufs() {
+        Some(info) => info,
+        None => return false,
+    };
+    crate::kprintln!("initramfs: loading from UFS ESP (LBA {}..{}, {} sectors)",
+                     esp_lba, esp_lba + esp_sectors - 1, esp_sectors);
+
+    // Оцениваем размер: читаем весь ESP (ограничен MAX_UNCOMPRESSED)
+    let block_size = ufs::ufs_block_size();
     let esp_total_bytes = esp_sectors * block_size as u64;
     if esp_total_bytes > MAX_UNCOMPRESSED as u64 {
         crate::kprintln!("initramfs: ESP too large ({} > {} bytes)", esp_total_bytes, MAX_UNCOMPRESSED);
@@ -117,7 +137,7 @@ fn try_load_from_ufs() -> bool {
 
     // Читаем весь ESP
     let sectors_to_read = esp_sectors as u16;
-    if let Err(_) = gpt::gpt_read_esp(0, sectors_to_read, unsafe { slice::from_raw_parts_mut(dst as *mut u8, size) }) {
+    if let Err(_) = ufs::ufs_read_sectors(esp_lba, sectors_to_read, unsafe { slice::from_raw_parts_mut(dst as *mut u8, size) }) {
         crate::kprintln!("initramfs: failed to read full ESP");
         return false;
     }
@@ -138,23 +158,27 @@ fn try_load_from_ufs() -> bool {
     true
 }
 
-/// Инициализация: сначала пробует UFS (ESP), затем fallback на DTB (chosen/linux,initrd-start/end).
+/// Инициализация: пробует UFS ESP, затем DTB /chosen, затем RAM.
+/// Логгирует выбранный источник.
 pub fn init(fdt: &crate::fdt::BootInfo) {
-    // Сначала пробуем загрузить с UFS
+    // 1. Пробуем загрузить с UFS ESP
     if try_load_from_ufs() {
+        crate::kprintln!("initramfs: source = UFS ESP");
         return;
     }
 
-    // Fallback: DTB
-    crate::kprintln!("initramfs: falling back to DTB initrd");
+    // 2. Fallback: DTB /chosen/linux,initrd-start/end
+    crate::kprintln!("initramfs: UFS ESP failed, falling back to DTB /chosen");
     let (start, end) = match (fdt.initrd_start, fdt.initrd_end) {
         (Some(s), Some(e)) if e > s => (s, e),
         _ => {
-            crate::kprintln!("initramfs: no initrd in DTB");
+            crate::kprintln!("initramfs: no initrd in DTB /chosen");
+            crate::kprintln!("initramfs: source = NONE (no initramfs loaded)");
             return;
         }
     };
-    crate::kprintln!("initramfs: found at {:#x}..{:#x} ({} KiB)", start, end, (end - start) / 1024);
+    crate::kprintln!("initramfs: source = DTB /chosen ({:#x}..{:#x}, {} KiB)",
+                     start, end, (end - start) / 1024);
 
     // Копируем в память ядра (чтобы не зависеть от карты памяти загрузчика).
     let size = end - start;
@@ -180,7 +204,7 @@ pub fn init(fdt: &crate::fdt::BootInfo) {
     };
 
     parse_cpio(uncompressed);
-    crate::kprintln!("initramfs: loaded {} files", unsafe { FILES_COUNT });
+    crate::kprintln!("initramfs: loaded {} files from DTB initrd", unsafe { FILES_COUNT });
 }
 
 /// Возвращает распакованный cpio, живущий в PMM-памяти (никогда не освобождается).

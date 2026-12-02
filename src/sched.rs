@@ -9,9 +9,14 @@
 //! * Готовый поток может выполниться на любом CPU: выбор и перевод в Running
 //!   выполняются под `SCHED`, поэтому два ядра не возьмут один поток.
 //! * Переключение контекста идёт в два шага: текущий поток переводится в
-//!   `Switching`, после фактического сохранения SP новое ядро/поток вызывает
-//!   `complete_switch` и делает его `Ready`. Это закрывает гонку «другое ядро
-//!   увидело Ready раньше, чем сохранился SP».
+//!   `Switching` (с целевым состоянием в `switch_to`) ещё до сохранения SP,
+//!   после фактического сохранения SP новое ядро/поток вызывает
+//!   `complete_switch` и переводит его в `switch_to`. Это закрывает гонку
+//!   «другое ядро увидело Ready раньше, чем сохранился SP» и не даёт
+//!   переиспользовать стек, пока на нём ещё работает ядро.
+//! * `wake()` и `kill_thread()` для потока в `Switching` не меняют состояние
+//!   сразу, а ставят `wake_pending`/`kill_pending`; решение принимает
+//!   `complete_switch` уже после сохранения контекста.
 use crate::{
     ipc, mmu, smp,
     sync::{irq_restore, irq_save, IrqGuard, SpinLock, Global},
@@ -83,6 +88,9 @@ pub enum State {
 #[derive(Clone, Copy)]
 struct Thread {
     state: State,
+    /// Состояние, в которое поток перейдёт после сохранения SP (`Switching`).
+    /// Пока контекст не сохранён, поток нельзя делать `Ready`/`Dead`.
+    switch_to: State,
     sp: usize,
     wake: u64,
     deadline: u64,
@@ -108,6 +116,7 @@ struct Thread {
 
 const EMPTY: Thread = Thread {
     state: State::Unused,
+    switch_to: State::Unused,
     sp: 0,
     wake: 0,
     deadline: NO_DEADLINE,
@@ -189,6 +198,16 @@ thread_trampoline:
 "#
 );
 
+/// Помечает поток как «контекст сохраняется» и запоминает, в какое состояние
+/// он должен перейти после сохранения SP. Пока поток в `Switching`, `wake()`
+/// не делает его `Ready`, а `kill_thread()` — `Dead`: иначе другое ядро могло
+/// бы запустить его по ещё не сохранённому SP (два ядра на одном стеке) или
+/// переиспользовать стек, пока ядро ещё работает на нём.
+fn begin_switch(s: &mut Sched, tid: usize, target: State) {
+    s.threads[tid].switch_to = target;
+    s.threads[tid].state = State::Switching;
+}
+
 /// Завершает переключение: предыдущий поток этого CPU уже сохранён.
 fn complete_switch() {
     let cpu = smp::current_cpu_index();
@@ -196,22 +215,29 @@ fn complete_switch() {
     if prev == NONE || prev >= MAX_THREADS {
         return;
     }
-    let mut s = SCHED.lock();
-    let t = &mut s.threads[prev];
-    match t.state {
-        State::Switching => {
+    let mut woken = false;
+    {
+        let mut s = SCHED.lock();
+        let t = &mut s.threads[prev];
+        if t.state == State::Switching {
+            let mut next = t.switch_to;
             if t.kill_pending {
-                t.state = State::Dead;
+                next = State::Dead;
+            } else if t.wake_pending && matches!(next, State::Blocked | State::Sleeping) {
+                // Пробуждение пришло, пока сохранялся SP: поток уже готов.
+                next = State::Ready;
+                t.wake_pending = false;
+                woken = true;
+            }
+            t.state = next;
+            if !matches!(next, State::Blocked | State::Sleeping) {
                 t.deadline = NO_DEADLINE;
-            } else {
-                t.state = State::Ready;
             }
         }
-        State::Exiting => {
-            t.state = State::Dead;
-            t.deadline = NO_DEADLINE;
-        }
-        _ => {}
+    }
+    if woken {
+        // Поток стал готов, но его прежнее ядро уже занято другим: будим остальные.
+        smp::broadcast_resched();
     }
 }
 
@@ -386,8 +412,16 @@ fn do_switch(cur: usize, next: usize) {
     let daif = irq_save();
     let (cur_sp_ptr, next_sp) = {
         let mut s = SCHED.lock();
-        if s.threads[cur].state == State::Running {
-            s.threads[cur].state = State::Switching;
+        // Поток мог уже быть помечен Switching в sleep/block/exit — там это
+        // делается под тем же замком, чтобы wake/kill не увидели его готовым
+        // раньше, чем сохранён SP.
+        if s.threads[cur].state != State::Switching {
+            let target = match s.threads[cur].state {
+                State::Running => State::Ready,
+                State::Exiting => State::Dead,
+                other => other,
+            };
+            begin_switch(&mut s, cur, target);
         }
         s.threads[next].state = State::Running;
         s.threads[next].slice = SLICE_TICKS;
@@ -558,8 +592,11 @@ pub fn sleep_ticks(n: u64) {
         if s.threads[cur].kill_pending {
             return;
         }
-        s.threads[cur].state = State::Sleeping;
         s.threads[cur].wake = timer::ticks() + n;
+        // Switching ставим сразу под SCHED: иначе wake() между этим местом и
+        // сохранением SP сделал бы поток Ready, и другое ядро запустило бы его
+        // со старым SP (два ядра на одном стеке).
+        begin_switch(&mut s, cur, State::Sleeping);
         let next = take_next(&mut s, cpu, false);
         if next == cur {
             s.threads[cur].state = State::Running;
@@ -588,8 +625,9 @@ pub fn block_current_until(deadline: u64) {
         if s.threads[cur].kill_pending {
             return;
         }
-        s.threads[cur].state = State::Blocked;
         s.threads[cur].deadline = deadline;
+        // См. комментарий в sleep_ticks: Switching до сохранения SP.
+        begin_switch(&mut s, cur, State::Blocked);
         let next = take_next(&mut s, cpu, false);
         if next == cur {
             s.threads[cur].state = State::Running;
@@ -640,8 +678,7 @@ pub extern "C" fn thread_exit() -> ! {
         let _g = IrqGuard::new();
         let mut s = SCHED.lock();
         if cur < MAX_THREADS {
-            s.threads[cur].state = State::Exiting;
-            s.threads[cur].deadline = NO_DEADLINE;
+            begin_switch(&mut s, cur, State::Dead);
         }
         let next = take_next(&mut s, cpu, false);
         if next == cur {

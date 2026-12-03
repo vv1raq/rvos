@@ -148,6 +148,17 @@ The kernel crate is named `mk` (target `aarch64-unknown-none-softfloat`), compil
 5. Add self-test function (`fn your_driver_selftest()`) for QEMU verification.
 6. Document in `README.md` under **Drivers** section.
 
+### Working with Proprietary Firmware Blobs
+
+Some drivers (Adreno GPU, UFS PHY, etc.) require proprietary firmware blobs that **cannot be committed to the repository**. When adding such a driver:
+
+1. **Document the required blobs** in the driver's documentation and in `README.md` under "Obtaining Firmware Blobs".
+2. **Design the driver to gracefully degrade** if firmware is missing (log a warning, continue with reduced functionality).
+3. **Use `initramfs::find()`** to locate blobs in the initramfs at runtime.
+4. **Add a `*_selftest()`** that works both with and without firmware (on QEMU it should skip hardware-dependent parts).
+
+The `initramfs/` directory is in `.gitignore`. Contributors must obtain blobs from their device's stock firmware (see "Obtaining Firmware Blobs" in README).
+
 ### Documentation
 
 - Update `README.md` (and `README.ru.md`) for user-facing changes.

@@ -98,6 +98,68 @@ Notes:
 - The UFS and UFS PHY nodes are `disabled` in the stock DTB; the bootloader or a patched DTB must enable them (see [UFS](#ufs-driver-and-storage-boot)).
 - The console is the GENI serial engine at `0x4c8c000` (`/soc/qcom,qup_uart@4c8c000`). Boot stages can also be signalled with the PMIC vibration motor when no console is available.
 
+## Obtaining Firmware Blobs
+
+The Adreno 619 GPU driver and some other drivers require proprietary firmware blobs (`a619_gmu.bin`, `a619_zap.mdt`, etc.). **These blobs are proprietary Qualcomm binaries and cannot be distributed in this repository.** You must obtain them from your device's stock firmware.
+
+### From Stock Firmware (Recommended)
+
+1. Download the stock firmware for your device (Poco X4 Pro / SM6375) from [xiaomifirmwareupdater.com](https://xiaomifirmwareupdater.com) or the official Xiaomi source.
+
+2. Extract the `super.img` and unpack the logical partitions:
+   ```sh
+   simg2img super.img super.raw.img
+   python3 lpunpack.py super.raw.img output/
+   ```
+
+3. Extract the required blobs from `vendor_a.img`:
+   ```sh
+   # Create target directory
+   mkdir -p initramfs/lib/firmware/qcom/
+
+   # Extract GPU firmware
+   debugfs -R 'dump /firmware/a619_gmu.bin /tmp/a619_gmu.bin' output/vendor_a.img
+   debugfs -R 'dump /firmware/a619_zap.mdt /tmp/a619_zap.mdt' output/vendor_a.img
+   debugfs -R 'dump /firmware/a619_zap.b00 /tmp/a619_zap.b00' output/vendor_a.img
+   debugfs -R 'dump /firmware/a619_zap.b01 /tmp/a619_zap.b01' output/vendor_a.img
+   debugfs -R 'dump /firmware/a619_zap.b02 /tmp/a619_zap.b02' output/vendor_a.img
+   debugfs -R 'dump /firmware/a619_zap.elf /tmp/a619_zap.elf' output/vendor_a.img
+
+   # Copy to initramfs tree
+   cp /tmp/a619_gmu.bin /tmp/a619_zap.* initramfs/lib/firmware/qcom/
+   ```
+
+4. Build the initramfs with the firmware included:
+   ```sh
+   make initramfs
+   make build
+   ```
+
+### From Linux Firmware Repository (Alternative)
+
+Sometimes Qualcomm firmware appears in the upstream linux-firmware repository:
+```sh
+git clone https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git
+# Look for: qcom/a619_gmu.bin, qcom/a619_zap.mdt, etc.
+cp linux-firmware/qcom/a619_gmu.bin initramfs/lib/firmware/qcom/
+cp linux-firmware/qcom/a619_zap.* initramfs/lib/firmware/qcom/
+```
+
+### What Happens Without Firmware
+
+If the firmware blobs are not present in `initramfs.cpio`:
+- The Adreno GPU driver will complete probe with clocks/power enabled
+- GMU firmware will not be loaded; the GPU will not be fully operational
+- The system will still boot to the shell (`rvsh`) and all other subsystems (UFS, IPC, scheduler, etc.) will work
+
+The kernel logs will show:
+```
+adreno: GMU firmware load skipped: NotSupported
+adreno: probe ok (clocks+power on; CP/GMU firmware not started)
+```
+
+> **Note:** The firmware blobs are **not** tracked in git (see `.gitignore`). Each developer must extract them from their own device's stock firmware.
+
 ## Architecture
 
 ### Boot

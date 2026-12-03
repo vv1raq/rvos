@@ -20,6 +20,8 @@ mod reg {
     pub const GENI_STATUS: usize = 0x040;
     /// Режим DMA: бит 0 = GENI_DMA_MODE_EN (нам нужен FIFO-режим)
     pub const SE_GENI_DMA_MODE_EN: usize = 0x258;
+    /// UART режим: биты настройки протокола (8N1, парность, стоп-биты)
+    pub const SE_GENI_UART_MODE_REG: usize = 0x200;
     /// Команда мастера: opcode [30:27], параметр (длина, байты) [15:0]
     pub const SE_GENI_M_CMD0: usize = 0x600;
     /// Статус прерываний мастера
@@ -70,6 +72,9 @@ pub fn early_init(base: usize) {
     wr(base, reg::SE_GENI_TX_WATERMARK_REG, 0);
     // RX watermark: срабатывает при 1 слове в FIFO
     wr(base, reg::SE_GENI_RX_WATERMARK_REG, 1);
+    // UART режим: 8N1 (8 бит данных, без паритета, 1 стоп-бит)
+    // SE_GENI_UART_MODE_REG: бит 0 = TX_EN, бит 1 = RX_EN, биты [3:2] = 00 (8 бит), бит 4 = 0 (no parity), бит 5 = 0 (1 stop)
+    wr(base, reg::SE_GENI_UART_MODE_REG, 0x3); // TX_EN=1, RX_EN=1
     // Сбросить висячие прерывания от ABL
     wr(base, reg::SE_GENI_M_IRQ_CLEAR, 0xFFFF_FFFF);
     wr(base, reg::SE_GENI_S_IRQ_CLEAR, 0xFFFF_FFFF);

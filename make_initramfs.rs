@@ -28,6 +28,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("copying {} -> {}", user_bin, dst);
         fs::copy(&user_bin, &dst)?;
     }
+
+    // Копируем firmware из initramfs/ (рекурсивно), например GPU GMU:
+    // initramfs/lib/firmware/qcom/a619_gmu.bin -> /lib/firmware/qcom/a619_gmu.bin
+    let fw_src = format!("{}/initramfs", manifest_dir);
+    if std::path::Path::new(&fw_src).exists() {
+        copy_tree(&fw_src, &out_dir)?;
+        println!("firmware tree copied from {}", fw_src);
+    }
     
     // Check files exist
     for name in &names {
@@ -77,6 +85,26 @@ fn add_dir_entries(archive: &mut Vec<u8>, base: &str, prefix: &str) -> Result<()
         } else {
             let data = fs::read(&path)?;
             add_cpio_entry(archive, &full_name, &data)?;
+        }
+    }
+    Ok(())
+}
+
+/// Рекурсивно копирует дерево `src` в `dst`, создавая недостающие каталоги.
+fn copy_tree(src: &str, dst: &str) -> Result<(), std::io::Error> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let target = format!("{}/{}", dst, name);
+        if path.is_dir() {
+            fs::create_dir_all(&target)?;
+            copy_tree(&path.to_string_lossy(), &target)?;
+        } else {
+            if let Some(parent) = std::path::Path::new(&target).parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&path, &target)?;
         }
     }
     Ok(())

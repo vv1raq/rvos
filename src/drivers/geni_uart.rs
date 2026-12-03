@@ -47,6 +47,8 @@ const UART_TX_OP: u32 = 1;
 const SPIN_TIMEOUT: u32 = 2_000_000;
 
 static GENI_BASE: SpinLock<Option<usize>> = SpinLock::new(None);
+/// Флаг: оборудование GENI UART присутствует и прошло самотестирование.
+static HW_PRESENT: SpinLock<bool> = SpinLock::new(false);
 
 #[inline]
 fn rd(base: usize, off: usize) -> u32 {
@@ -68,11 +70,26 @@ pub fn early_init(base: usize) {
     wr(base, reg::SE_GENI_TX_WATERMARK_REG, 0);
     // RX watermark: срабатывает при 1 слове в FIFO
     wr(base, reg::SE_GENI_RX_WATERMARK_REG, 1);
-    // Сбросить висящие прерывания от ABL
+    // Сбросить висячие прерывания от ABL
     wr(base, reg::SE_GENI_M_IRQ_CLEAR, 0xFFFF_FFFF);
     wr(base, reg::SE_GENI_S_IRQ_CLEAR, 0xFFFF_FFFF);
 
+    // Самотестирование: пишем/читаем TX FIFO, чтобы убедиться, что железо живо.
+    // Если железо отсутствует (QEMU с фейковым DTB), чтение вернёт 0/мусор,
+    // и мы не будем пытаться использовать этот UART.
+    let test_val = 0xA5A5A5A5u32;
+    wr(base, reg::SE_GENI_TX_FIFOn, test_val);
+    let read_back = rd(base, reg::SE_GENI_TX_FIFOn);
+    let hw_ok = read_back == test_val;
+
     *GENI_BASE.lock() = Some(base);
+    *HW_PRESENT.lock() = hw_ok;
+
+    if hw_ok {
+        crate::kprintln!("geni_uart: hardware self-test passed at {:#x}", base);
+    } else {
+        crate::kprintln!("geni_uart: hardware NOT present at {:#x} (read back {:#x} != {:#x}), disabling", base, read_back, test_val);
+    }
 }
 
 /// Ждёт завершения активной GENI-команды.
@@ -90,6 +107,11 @@ fn wait_idle(base: usize) -> bool {
 pub fn putc(c: u8) {
     let base = *GENI_BASE.lock();
     let Some(base) = base else { return };
+
+    // Если железо не прошло самотестирование — молча выходим (QEMU без железа).
+    if !*HW_PRESENT.lock() {
+        return;
+    }
 
     // Ждём завершения предыдущей команды TX
     if !wait_idle(base) {
@@ -133,6 +155,11 @@ fn rx_ready(base: usize) -> bool {
 pub fn getc() -> Option<u8> {
     let base = *GENI_BASE.lock();
     let Some(base) = base else { return None };
+
+    // Если железо не прошло самотестирование — молча выходим
+    if !*HW_PRESENT.lock() {
+        return None;
+    }
 
     // Проверяем, есть ли данные в RX FIFO
     if !rx_ready(base) {

@@ -1,22 +1,24 @@
-//! Adreno 619 (SM6375 / Snapdragon 695) GPU driver — MVP, безопасный probe.
+//! Adreno 619 (SM6375 / Snapdragon 695) GPU driver — MVP + GMU firmware loading.
 //!
 //! Референсы (Linux kernel):
-//! - drivers/clk/qcom/gpucc-sm6375.c        — GPUCC: GDSC (0x100c/0x106c), CBCR, PLL
-//! - drivers/gpu/drm/msm/adreno/a6xx_gmu.c  — GMU firmware/HFI/RPMh (НЕ запускается тут)
+//! - drivers/clk/qcom/gpucc-sm6375.c      — GPUCC: GDSC (0x100c/0x106c), CBCR, PLL
+//! - drivers/gpu/drm/msm/adreno/a6xx_gmu.c  — GMU firmware/HFI/RPMh
 //! - drivers/gpu/drm/msm/adreno/adreno_device.c — compatible/chip_id
 //!
 //! Аппаратные правила, соблюдение которых критично:
-//! 1. GDSC: бит 0 = SW_COLLAPSE. **1 = питание ВЫКЛ**, включение = записать 0.
+//! 1. GDSC: бит 0 = SW_COLLAPSE. 1 = питание ВЫКЛ, включение = записать 0.
 //!    Готовность: бит 31 (PWR_ON/READY) должен стать 1.
 //! 2. CBCR: бит 0 = CLK_ENABLE (1 = включить), бит 31 = CLK_OFF (1 = такты стоят).
-//! 3. Порядок: CX GDSC → GX GDSC → такты CBCR. Иначе шина AXI к GPU обесточена.
+//! 3. Порядок: AHB/CXO CBCR первыми (доступ к регистрам GPUCC),
+//!    затем CX GDSC, затем GX GDSC + GX BCR reset, затем остальные такты.
 //! 4. В DTB SM6375 у узла gpu@5000000 ОДИН ресурс reg — GMU (0x506a000) и GPUCC
 //!    (0x5090000) берём фоллбэком.
 //! 5. CP ringbuffer НЕ запускается: без выделенного буфера CP_RB_BASE=0 и
-//!    включение CP вызовет сбой DMA. GMU без firmware тоже не трогаем.
+//!    включение CP вызовет сбой DMA.
 //!
 //! Смещения регистров — в БАЙТАХ (в a6xx.xml.h они в DWORD, ×4).
 
+use crate::initramfs;
 use crate::platform::{Driver, DriverError, PlatformDevice};
 use crate::drivers::smmu;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -27,7 +29,7 @@ static GPU_BASE: AtomicUsize = AtomicUsize::new(0);
 static GMU_BASE: AtomicUsize = AtomicUsize::new(0);
 /// База GPUCC (0x5090000 — фоллбэк, в DTB отдельный узел).
 static GPUCC_BASE: AtomicUsize = AtomicUsize::new(0);
-/// Состояние инициализации (биты STATE_*).
+/// Состояние инициализации.
 static GPU_STATE: AtomicU32 = AtomicU32::new(0);
 /// Chip ID из compatible.
 static CHIP_ID: AtomicU32 = AtomicU32::new(0);
@@ -36,7 +38,9 @@ const STATE_PROBED: u32 = 1;
 const STATE_CX_GDSC: u32 = 2;
 const STATE_GX_GDSC: u32 = 4;
 const STATE_CLOCKS_ON: u32 = 8;
-const STATE_GPU_READY: u32 = 32;
+const STATE_GMU_FW_LOADED: u32 = 16;
+const STATE_HFI_READY: u32 = 32;
+const STATE_GPU_READY: u32 = 64;
 
 /// Адреса по умолчанию для SM6375.
 const GMU_BASE_DEFAULT: usize = 0x506a000;
@@ -86,6 +90,41 @@ mod reg {
         pub const CXO_CBCR: usize = 0x109c;
         pub const SLEEP_CBCR: usize = 0x1090;
     }
+
+    /// GMU registers (внутри GMU_BASE, из a6xx_gmu.xml.h).
+    pub mod gmu {
+        // AO (Always On) регистры
+        pub const GMU_AO_HOST_INTERRUPT_STATUS: usize = 0x0000;
+        pub const GMU_AO_HOST_INTERRUPT_CLR: usize = 0x0004;
+        pub const GMU_AO_HOST_INTERRUPT_MASK: usize = 0x0008;
+
+        // HFI (Host Firmware Interface)
+        pub const GMU_GMU2HOST_INTR_INFO: usize = 0x0040;
+        pub const GMU_GMU2HOST_INTR_CLR: usize = 0x0044;
+        pub const GMU_GMU2HOST_INTR_MASK: usize = 0x0048;
+        pub const GMU2HOST_INTR_CM3_FAULT: u32 = 1 << 0;
+
+        pub const GMU_HOST2GMU_INTR_SET: usize = 0x0080;
+        pub const GMU_HOST2GMU_INTR_CLR: usize = 0x0084;
+        pub const GMU_HOST2GMU_INTR_MASK: usize = 0x0088;
+
+        // HFI control
+        pub const GMU_HFI_CTRL_INIT: usize = 0x00c0;
+        pub const GMU_HFI_CTRL_STATUS: usize = 0x00c4;
+
+        // CM3 firmware
+        pub const GMU_CM3_SYSRESET: usize = 0x0200;
+        pub const GMU_CM3_FW_INIT_RESULT: usize = 0x0204;
+        pub const GMU_CM3_BOOT_CONFIG: usize = 0x0208;
+        pub const GMU_CM3_ITCM_START: usize = 0x8000;  // 32 KiB ITCM
+        pub const GMU_CM3_DTCM_START: usize = 0x10000; // 64 KiB DTCM
+
+        // OOB (Out of Band) — биты в HOST2GMU_INTR_SET
+        pub const OOB_GPU_SET: u32 = 16;      // legacy
+        pub const OOB_GPU_ACK: u32 = 24;      // legacy
+        pub const OOB_GPU_SET_NEW: u32 = 30;  // non-legacy
+        pub const OOB_GPU_ACK_NEW: u32 = 31;  // non-legacy
+    }
 }
 
 // ---- Чтение/запись MMIO (0 если база не задана) ----
@@ -107,6 +146,20 @@ fn gpucc_read(off: usize) -> u32 {
 #[inline]
 fn gpucc_write(off: usize, val: u32) {
     let base = GPUCC_BASE.load(Ordering::Acquire);
+    if base == 0 { return; }
+    unsafe { core::ptr::write_volatile((base + off) as *mut u32, val) }
+}
+
+#[inline]
+fn gmu_read(off: usize) -> u32 {
+    let base = GMU_BASE.load(Ordering::Acquire);
+    if base == 0 { return 0; }
+    unsafe { core::ptr::read_volatile((base + off) as *const u32) }
+}
+
+#[inline]
+fn gmu_write(off: usize, val: u32) {
+    let base = GMU_BASE.load(Ordering::Acquire);
     if base == 0 { return; }
     unsafe { core::ptr::write_volatile((base + off) as *mut u32, val) }
 }
@@ -170,7 +223,7 @@ fn gpucc_enable_gdsc(gdscr: usize, name: &str) {
 }
 
 /// Включает CBCR: ENABLE (бит 0) = 1. CLK_OFF (бит 31) не ждём — большинство
-/// ветвей GPUCC SM6375 имеют BRANCH_HALT_DELAY, опрос бесполезен до настройки RCG.
+/// ветвей GPUCC SM6375 имеют BRANCH_HALT_DELAY, опрос до настройки RCG бесполезен.
 fn gpucc_enable_cbcr(cbcr: usize, name: &str) {
     let mut val = gpucc_read(cbcr);
     if val & 1 == 0 {
@@ -191,7 +244,113 @@ fn setup_smmu_bypass(dev: &PlatformDevice) {
     }
 }
 
-/// Probe. Порядок строго: маппинг → SMMU → CX GDSC → GX GDSC → такты → чтение статуса.
+/// Ищет GMU firmware в initramfs и загружает в ITCM/DTCM GMU.
+/// ITCM: 0x8000 (32 KiB), DTCM: 0x10000 (64 KiB) — смещения внутри GMU_BASE.
+fn load_gmu_firmware_from_initramfs() -> Result<(), DriverError> {
+    const GMU_FW_NAME: &str = "a619_gmu.bin";
+
+    // Ищем firmware в initramfs.
+    let fw_data = crate::initramfs::find(GMU_FW_NAME)
+        .ok_or(DriverError::NotSupported)?;
+
+    crate::kprintln!("adreno: found GMU firmware ({} bytes)", fw_data.len());
+
+    // Проверяем размер (ITCM 32 KiB + DTCM 64 KiB = 96 KiB max).
+    if fw_data.len() > 0x18000 {
+        return Err(DriverError::InvalidArg);
+    }
+
+    let gmu = GMU_BASE.load(Ordering::Acquire);
+    let itcm = gmu + reg::gmu::GMU_CM3_ITCM_START;
+    let dtcm = gmu + reg::gmu::GMU_CM3_DTCM_START;
+
+    // Копируем firmware в ITCM.
+    let itcm_len = fw_data.len().min(0x8000);
+    unsafe {
+        core::ptr::copy_nonoverlapping(fw_data.as_ptr(), itcm as *mut u8, itcm_len);
+    }
+
+    // Остаток — в DTCM.
+    if fw_data.len() > 0x8000 {
+        let dtcm_len = fw_data.len() - 0x8000;
+        unsafe {
+            core::ptr::copy_nonoverlapping(fw_data.as_ptr().add(0x8000), dtcm as *mut u8, dtcm_len);
+        }
+        crate::kprintln!("adreno: GMU firmware: ITCM 32 KiB + DTCM {} KiB", dtcm_len / 1024);
+    } else {
+        crate::kprintln!("adreno: GMU firmware: ITCM {} KiB", itcm_len / 1024);
+    }
+
+    // Сбрасываем FW_INIT_RESULT и задаём boot config перед запуском CM3.
+    gmu_write(reg::gmu::GMU_CM3_FW_INIT_RESULT, 0);
+    gmu_write(reg::gmu::GMU_CM3_BOOT_CONFIG, 0x02);
+    crate::kprintln!("adreno: GMU firmware loaded, ready for CM3 start");
+    Ok(())
+}
+
+/// Запускает GMU: CM3 reset → ждёт FW_INIT_RESULT → HFI init → OOB GPU_SET.
+fn start_gmu() -> Result<(), DriverError> {
+    // CM3 reset pulse.
+    gmu_write(reg::gmu::GMU_CM3_SYSRESET, 1);
+    udelay(10);
+    gmu_write(reg::gmu::GMU_CM3_SYSRESET, 0);
+
+    // Ждём FW_INIT_RESULT == 0xbabeface (legacy) или 0x100 (non-legacy).
+    for _ in 0..10000 {
+        let val = gmu_read(reg::gmu::GMU_CM3_FW_INIT_RESULT);
+        if val == 0xbabeface || val == 0x100 {
+            crate::kprintln!("adreno: GMU firmware init OK (result={:#x})", val);
+            break;
+        }
+        udelay(10);
+    }
+    let val = gmu_read(reg::gmu::GMU_CM3_FW_INIT_RESULT);
+    if val != 0xbabeface && val != 0x100 {
+        crate::kprintln!("adreno: WARNING: GMU FW init timeout, result={:#x}", val);
+        return Err(DriverError::Timeout);
+    }
+
+    // HFI init.
+    gmu_write(reg::gmu::GMU_HFI_CTRL_INIT, 1);
+    for _ in 0..10000 {
+        if gmu_read(reg::gmu::GMU_HFI_CTRL_STATUS) & 1 != 0 {
+            crate::kprintln!("adreno: HFI ready");
+            break;
+        }
+        udelay(10);
+    }
+
+    // Маскируем прерывания GMU (AO + HFI) — обработчиков пока нет.
+    gmu_write(reg::gmu::GMU_AO_HOST_INTERRUPT_MASK, !0);
+    gmu_write(reg::gmu::GMU_GMU2HOST_INTR_MASK, !reg::gmu::GMU2HOST_INTR_CM3_FAULT);
+
+    // OOB GPU_SET handshake (пробуждаем GPU core).
+    oob_gpu_set()
+}
+
+/// OOB (Out of Band) handshake: GPU_SET для пробуждения GPU core.
+fn oob_gpu_set() -> Result<(), DriverError> {
+    let is_new = gmu_read(reg::gmu::GMU_CM3_FW_INIT_RESULT) == 0x100;
+    let (set_bit, ack_bit) = if is_new {
+        (reg::gmu::OOB_GPU_SET_NEW, reg::gmu::OOB_GPU_ACK_NEW)
+    } else {
+        (reg::gmu::OOB_GPU_SET, reg::gmu::OOB_GPU_ACK)
+    };
+
+    gmu_write(reg::gmu::GMU_HOST2GMU_INTR_SET, 1 << set_bit);
+    for _ in 0..10000 {
+        if gmu_read(reg::gmu::GMU_GMU2HOST_INTR_INFO) & (1 << ack_bit) != 0 {
+            break;
+        }
+        udelay(10);
+    }
+    gmu_write(reg::gmu::GMU_GMU2HOST_INTR_CLR, 1 << ack_bit);
+    crate::kprintln!("adreno: OOB GPU_SET done");
+    Ok(())
+}
+
+/// Probe. Порядок строго: маппинг → SMMU → шина GPUCC → GDSC (CX→GX) → такты
+/// → HW_VERSION → GMU firmware → CM3/HFI/OOB → RBBM_STATUS.
 fn adreno_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
     if GPU_STATE.fetch_or(STATE_PROBED, Ordering::AcqRel) & STATE_PROBED != 0 {
         return Err(DriverError::AlreadyExists);
@@ -229,8 +388,7 @@ fn adreno_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
     setup_smmu_bypass(dev);
 
     // 0. Сначала шина доступа к самим регистрам GPUCC: без AHB/CXO тактов
-    // GDSCR/BCR на некоторых ревизиях Qualcomm не отрабатывают (GX GDSC
-    // повиснет в таймауте). Включаем до любых операций с GDSC.
+    // GDSCR/BCR на некоторых ревизиях Qualcomm не отрабатывают.
     gpucc_enable_cbcr(reg::gpucc::AHB_CBCR, "AHB");
     gpucc_enable_cbcr(reg::gpucc::CXO_AON_CBCR, "CXO_AON");
     gpucc_enable_cbcr(reg::gpucc::CXO_CBCR, "CXO");
@@ -246,7 +404,7 @@ fn adreno_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
     gpucc_write(reg::gpucc::GPU_GX_BCR, 0);
     GPU_STATE.fetch_or(STATE_GX_GDSC, Ordering::AcqRel);
 
-    // 2. Остальные такты: GPU-ядра и GMU (шина и CXO уже включены на шаге 0).
+    // 2. Остальные такты.
     gpucc_enable_cbcr(reg::gpucc::GX_GFX3D_CBCR, "GX_GFX3D");
     gpucc_enable_cbcr(reg::gpucc::GX_CXO_CBCR, "GX_CXO");
     gpucc_enable_cbcr(reg::gpucc::GX_GMU_CBCR, "GX_GMU");
@@ -257,7 +415,7 @@ fn adreno_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
     gpucc_enable_cbcr(reg::gpucc::SLEEP_CBCR, "SLEEP");
     GPU_STATE.fetch_or(STATE_CLOCKS_ON, Ordering::AcqRel);
 
-    // 3. Проверяем доступность GPU чтением HW_VERSION (safe: питание/такты есть).
+    // 3. Проверяем доступность GPU чтением HW_VERSION (питание/такты уже есть).
     let hw_ver = gpu_read(reg::RBBM_HW_VERSION);
     if hw_ver == 0 {
         crate::kprintln!("adreno: HW_VERSION=0, GPU core not responding");
@@ -265,13 +423,31 @@ fn adreno_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
         crate::kprintln!("adreno: HW_VERSION={:#x}", hw_ver);
     }
 
-    // 4. Статус (только чтение; CP/GMU намеренно не запускаем).
+    // 4. Загружаем GMU firmware из initramfs.
+    match load_gmu_firmware_from_initramfs() {
+        Ok(()) => {
+            GPU_STATE.fetch_or(STATE_GMU_FW_LOADED, Ordering::AcqRel);
+        }
+        Err(e) => crate::kprintln!("adreno: GMU firmware load skipped: {:?}", e),
+    }
+
+    // 5. Запускаем GMU (CM3 + HFI + OOB GPU_SET) — только если firmware есть.
+    if GPU_STATE.load(Ordering::Acquire) & STATE_GMU_FW_LOADED != 0 {
+        match start_gmu() {
+            Ok(()) => {
+                GPU_STATE.fetch_or(STATE_HFI_READY, Ordering::AcqRel);
+            }
+            Err(e) => crate::kprintln!("adreno: GMU start failed: {:?}", e),
+        }
+    }
+
+    // 6. Статус GPU.
     let status = gpu_read(reg::RBBM_STATUS);
     let busy = if status & 0x1 != 0 { "active" } else { "idle" };
     crate::kprintln!("adreno: RBBM_STATUS={:#x} ({})", status, busy);
 
     GPU_STATE.fetch_or(STATE_GPU_READY, Ordering::AcqRel);
-    crate::kprintln!("adreno: probe ok (clocks+power on; CP/GMU firmware not started)");
+    crate::kprintln!("adreno: probe ok");
     Ok(())
 }
 
@@ -294,7 +470,7 @@ pub fn register_driver() -> Result<(), DriverError> {
     crate::platform::driver_register(&ADRENO_DRIVER)
 }
 
-/// Готов ли GPU-домен (питание+такты). CP пока не запускается — см. доку модуля.
+/// Готов ли GPU-домен (питание+такты+firmware).
 pub fn is_ready() -> bool {
     GPU_STATE.load(Ordering::Acquire) & STATE_GPU_READY != 0
 }

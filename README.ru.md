@@ -197,7 +197,7 @@ make run-gui    # окно QEMU: framebuffer-консоль и клавиату�
 | Драйвер | Платформа | Назначение |
 | --- | --- | --- |
 | `pl011_drv`, `gic_v3_drv`, `timer_drv`, `virtio_mmio_drv` | QEMU `virt` | UART, GICv3, Generic Timer, virtio-mmio |
-| `geni_uart`, `msm_uart` | SM6375 | Консоль GENI SE UART (TX, а RX через `getc()`); `msm_uart` — устаревший драйвер UARTDM, на этом SoC не используется |
+| `geni_uart`, `msm_uart` | SM6375 | Консоль GENI SE UART (TX + RX, 8N1); `msm_uart` — устаревший драйвер UARTDM, на этом SoC не используется. RX реализован через `getc()` с поллингом RX FIFO; в `early_init()` аппаратный самотест отключает драйвер на QEMU (нет реального GENI) |
 | `gcc_sm6375`, `clock_verify` | SM6375 | Глобальный контроллер тактов; дамп состояния дерева тактов |
 | `spmi`, `pmic_sm6375`, `vibro` | SM6375 | Шина SPMI, PMIC, вибромотор как индикатор загрузки |
 | `pinmux` | SM6375 | Настройка пинов TLMM для консольного UART |

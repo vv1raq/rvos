@@ -259,7 +259,7 @@ Drivers describe themselves with a `Driver` (name, up to 8 `compatible` strings,
 | Driver | Platform | Purpose |
 | --- | --- | --- |
 | `pl011_drv`, `gic_v3_drv`, `timer_drv`, `virtio_mmio_drv` | QEMU `virt` | UART, GICv3, Generic Timer, virtio-mmio |
-| `geni_uart`, `msm_uart` | SM6375 | GENI SE UART console (TX, and RX through `getc()`); `msm_uart` is the legacy UARTDM driver, not used on this SoC |
+| `geni_uart`, `msm_uart` | SM6375 | GENI SE UART console (TX + RX, 8N1); `msm_uart` is the legacy UARTDM driver, not used on this SoC. RX implemented via `getc()` polling RX FIFO; hardware self-test in `early_init()` disables the driver on QEMU (no real GENI hardware) |
 | `gcc_sm6375`, `clock_verify` | SM6375 | Global clock controller; clock-tree status dump |
 | `spmi`, `pmic_sm6375`, `vibro` | SM6375 | SPMI bus, PMIC, vibration-motor boot indicator |
 | `pinmux` | SM6375 | TLMM pin configuration for the console UART |

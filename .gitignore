@@ -1,9 +1,6 @@
 /target
 user/target
 *.img
-*.py
-!gen_fake_dtb.py
-!patch_dtb.py
 fake_sm6375.dtb
 vendor_dtb
 kernel.bin

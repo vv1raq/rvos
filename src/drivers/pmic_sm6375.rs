@@ -220,10 +220,132 @@ pub fn register_driver() -> Result<(), DriverError> {
     platform::driver_register(&PMIC_DRIVER)
 }
 
-// pub use pmic_ldo_enable;
-// pub use pmic_ldo_set_voltage;
-// pub use pmic_buck_enable;
-// pub use pmic_buck_set_voltage;
-// pub use pmic_gpio_config;
-// pub use pmic_gpio_read;
-// pub use pmic_gpio_write;
+/// Display panel power control IDs (Poco X4 Pro / SM6375).
+/// These IDs MUST be obtained from the device tree (regulator nodes).
+/// Typical values for SM6375/Poco X4 Pro (Samsung E4 AMOLED):
+/// - VCI (panel logic): BUCK 2 or LDO
+/// - VDDIO (interface): LDO
+/// - VDD (core): BUCK
+pub mod panel_power {
+    use crate::platform::DriverError;
+    use crate::drivers::spmi::{spmi_read_reg, spmi_write_reg};
+    use crate::drivers::pmic_sm6375::{pmic_sid, pmic_buck_enable, pmic_ldo_enable, pmic_buck_set_voltage, pmic_ldo_set_voltage};
+    use crate::timer;
+    use core::sync::atomic::Ordering;
+
+    /// Микросекундная задержка (локальная копия, так как udelay недоступен)
+    fn udelay(us: u64) {
+        let start = timer::counter();
+        let freq = timer::freq();
+        if freq == 0 {
+            for _ in 0..us * 1000 {
+                core::hint::spin_loop();
+            }
+            return;
+        }
+        let ticks = (us * freq) / 1_000_000 + 1;
+        while timer::counter().wrapping_sub(start) < ticks {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// DSI panel power rail IDs (from device tree regulator nodes)
+    /// These IDs MUST match the regulator indices in the device tree.
+    /// For SM6375/Poco X4 Pro (Samsung E4 AMOLED):
+    pub const VCI_BUCK_ID: u8 = 2;    // VCI supply (panel logic/interface)
+    pub const VDDIO_LDO_ID: u8 = 5;   // VDDIO (interface supply)
+    pub const VDD_BUCK_ID: u8 = 3;    // VDD (panel core)
+    pub const AVDD_LDO_ID: u8 = 6;    // AVDD (analog supply)
+    pub const VDDIO_LDO_ID_2: u8 = 7; // Additional VDDIO if needed
+
+    /// Target voltages in mV (from panel spec / device tree)
+    pub const VCI_VOLTAGE_MV: u16 = 2850;    // VCI: 2.85V
+    pub const VDDIO_VOLTAGE_MV: u16 = 1800;  // VDDIO: 1.8V
+    pub const VDD_VOLTAGE_MV: u16 = 3300;    // VDD: 3.3V
+    pub const AVDD_VOLTAGE_MV: u16 = 5500;   // AVDD: 5.5V (for AMOLED)
+
+    /// Delay after enabling rail (microseconds)
+    const RAIL_ENABLE_DELAY_US: u64 = 5000; // 5ms
+
+    /// Enable all display power rails in correct sequence.
+    /// Sequence: VDD (core) -> VCI -> VDDIO -> AVDD
+    /// Each rail is enabled with proper voltage, then delay for stabilization.
+    pub fn panel_power_on() -> Result<(), DriverError> {
+        let sid = pmic_sid()?;
+        crate::kprintln!("panel: enabling display power rails...");
+
+        // 1. VDD (core supply) - BUCK
+        // Voltage: 3.3V
+        pmic_buck_set_voltage(3, 3300)?;
+        pmic_buck_enable(3, true)?;
+        udelay(5000);
+        crate::kprintln!("panel: VDD (BUCK 3) enabled @ 3300mV");
+
+        // 2. VCI (panel logic/interface) - BUCK or LDO
+        // Voltage: 2.85V
+        pmic_buck_set_voltage(2, 2850)?;
+        pmic_buck_enable(2, true)?;
+        udelay(5000);
+        crate::kprintln!("panel: VCI (BUCK 2) enabled @ 2850mV");
+
+        // 3. VDDIO (interface) - LDO
+        pmic_ldo_set_voltage(5, 1800)?;
+        pmic_ldo_enable(5, true)?;
+        udelay(5000);
+        crate::kprintln!("panel: VDDIO (LDO 5) enabled @ 1800mV");
+
+        // 4. AVDD (analog supply for AMOLED) - LDO
+        pmic_ldo_set_voltage(6, 5500)?;
+        pmic_ldo_enable(6, true)?;
+        udelay(5000);
+        crate::kprintln!("panel: AVDD (LDO 6) enabled @ 5500mV");
+
+        // 4. Additional VDDIO if needed
+        pmic_ldo_set_voltage(7, 1800)?;
+        pmic_ldo_enable(7, true)?;
+        udelay(5000);
+        crate::kprintln!("panel: VDDIO_2 (LDO 7) enabled @ 1800mV");
+
+        crate::kprintln!("panel: all display power rails enabled");
+        Ok(())
+    }
+
+    /// Disable all display power rails in reverse order
+    pub fn panel_power_off() -> Result<(), DriverError> {
+        crate::kprintln!("panel: disabling display power rails...");
+
+        // Reverse order: AVDD -> VDDIO -> VCI -> VDD
+        let _ = pmic_ldo_enable(7, false);
+        udelay(1000);
+        let _ = pmic_ldo_enable(6, false);
+        udelay(1000);
+        let _ = pmic_ldo_enable(5, false);
+        udelay(1000);
+        let _ = pmic_buck_enable(2, false);
+        udelay(1000);
+        let _ = pmic_buck_enable(3, false);
+        udelay(1000);
+
+        crate::kprintln!("panel: all display power rails disabled");
+        Ok(())
+    }
+
+    /// Read display panel ID via DCS (delegates to mdss_fb)
+    pub fn read_panel_id() -> Option<u32> {
+        // Delegate to mdss_fb which has the DSI RX path
+        crate::drivers::mdss_fb::dcs_read_display_id()
+    }
+}
+
+/// Удобные функции для внешнего вызова (from mdss_fb)
+pub fn panel_power_on() -> Result<(), DriverError> {
+    panel_power::panel_power_on()
+}
+
+pub fn panel_power_off() -> Result<(), DriverError> {
+    panel_power::panel_power_off()
+}
+
+pub fn panel_read_id() -> Option<u32> {
+    panel_power::read_panel_id()
+}

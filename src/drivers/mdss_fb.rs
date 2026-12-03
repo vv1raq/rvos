@@ -6,6 +6,7 @@
 use crate::platform::{Driver, DriverError, PlatformDevice};
 use crate::sync::SpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use crate::drivers::pmic_sm6375::{panel_power_on, panel_power_off, panel_read_id};
 
 /// MDSS/DPU базовый адрес (SM6375)
 const MDSS_BASE_DEFAULT: usize = 0xAE00000;
@@ -579,7 +580,8 @@ fn dcs_send_simple(cmd: u8) {
 /// 3. BTA (Bus Turn Around) - host yields bus to device
 /// 3. Poll RX FIFO for response
 /// 4. Parse DCS response (3 bytes: manufacturer + module + version)
-fn dcs_read_display_id() -> Option<u32> {
+/// Returns 24-bit panel ID (manufacturer<<16 | module<<8 | version) or None on error.
+pub fn dcs_read_display_id() -> Option<u32> {
     let dsi = DSI_BASE.load(Ordering::Acquire);
     if dsi == 0 {
         crate::kprintln!("mdss: DSI not mapped, cannot read panel ID");
@@ -703,13 +705,15 @@ fn dcs_read_display_id() -> Option<u32> {
 ///
 /// ВАЖНО: каждая vendor-специфичная команда зависит от конкретной панели.
 /// Для точной последовательности нужен dump из стокового ядра (dsi_panel_*.xml).
-fn panel_init_sequence_samsung_e4() {
+fn panel_init_sequence_samsung_e4() -> Result<(), DriverError> {
     crate::kprintln!("mdss: panel init sequence (Samsung E4 AMOLED)...");
     
+    // 0. Power on display rails (PMIC)
+    crate::drivers::pmic_sm6375::panel_power_on()?;
+    udelay(10_000); // wait for rails to stabilize
+    
     // 0. Hardware reset via GPIO (active low)
-    if let Err(e) = crate::drivers::pinmux::panel_reset_sequence() {
-        crate::kprintln!("mdss: panel reset failed: {:?}", e);
-    }
+    crate::drivers::pinmux::panel_reset_sequence()?;
     udelay(5_000); // 5 ms after hardware reset
     
     // 1. Soft Reset — сброс панели в начальное состояние
@@ -749,14 +753,15 @@ fn panel_init_sequence_samsung_e4() {
     dcs_send(dcs_cmd::SET_DISPLAY_BRIGHTNESS, &[0x7F]);
     
     crate::kprintln!("mdss: panel init sequence complete");
+    Ok(())
 }
 
 /// Panel init через MIPI DCS команды.
-fn init_panel_mipi_dcs() {
+fn init_panel_mipi_dcs() -> Result<(), DriverError> {
     let dsi = DSI_BASE.load(Ordering::Acquire);
     if dsi == 0 {
         crate::kprintln!("mdss: DSI not mapped, skipping panel init");
-        return;
+        return Err(DriverError::NotReady);
     }
     
     crate::kprintln!("mdss: panel init starting...");
@@ -764,19 +769,26 @@ fn init_panel_mipi_dcs() {
     // 0. Configure display panel GPIO pins (reset, TE)
     if let Err(e) = crate::drivers::pinmux::tlmm_setup_display_panel() {
         crate::kprintln!("mdss: panel GPIO setup failed: {:?}", e);
+        return Err(e);
     }
     // TE interrupt setup (optional, for vsync sync)
     let _ = crate::drivers::pinmux::tlmm_setup_te_interrupt();
     
     // Полная init последовательность
-    panel_init_sequence_samsung_e4();
+    if let Err(e) = panel_init_sequence_samsung_e4() {
+        crate::kprintln!("mdss: panel init sequence failed: {:?}", e);
+        // Try to power off on failure
+        let _ = crate::drivers::pmic_sm6375::panel_power_off();
+        return Err(e);
+    }
     
     // Читаем ID панели (для информации; требует DSI RX — пока заглушка)
-    if let Some(id) = dcs_read_display_id() {
+    if let Some(id) = crate::drivers::pmic_sm6375::panel_read_id() {
         crate::kprintln!("mdss: panel ID: {:#010x}", id);
     }
     
     crate::kprintln!("mdss: panel init done");
+    Ok(())
 }
 
 /// Калибрует DSI PHY для заданной битовой скорости на lane.
@@ -954,11 +966,14 @@ pub fn init_fb() -> Result<(), DriverError> {
     init_dpu();
     init_layer_mixer();
     
-    // 4. DSI Host (stub)
+    // 4. DSI Host
     init_dsi_host();
     
-    // 5. Panel init (stub)
-    init_panel_mipi_dcs();
+    // 5. Panel init (MIPI DCS)
+    if let Err(e) = init_panel_mipi_dcs() {
+        crate::kprintln!("mdss: panel init failed: {:?}", e);
+        return Err(e);
+    }
     
     // 5. Выделение фреймбуфера
     // Poco X4 Pro: 1080x2400, 4 байта на пиксель (XRGB8888)
@@ -1046,8 +1061,26 @@ pub fn fb_write_byte(b: u8) {
     // Пока заглушка
 }
 
-pub fn fb_ready() -> bool {
-    FB_READY.load(Ordering::Acquire)
+/// Завершение работы фреймбуфера и отключение питания панели
+pub fn fb_shutdown() -> Result<(), DriverError> {
+    crate::kprintln!("fb: shutting down framebuffer and panel power...");
+    
+    // Отключаем DPU
+    mdss_wr(dpu_reg::DPU_CTL, 0);
+    
+    // Отключаем питание панели
+    if let Err(e) = crate::drivers::pmic_sm6375::panel_power_off() {
+        crate::kprintln!("fb: panel power off failed: {:?}", e);
+    }
+    
+    FB_READY.store(false, Ordering::Release);
+    crate::kprintln!("fb: shutdown complete");
+    Ok(())
+}
+
+/// Публичный API для выключения питания панели
+pub fn fb_panel_power_off() -> Result<(), DriverError> {
+    crate::drivers::pmic_sm6375::panel_power_off()
 }
 
 /// Регистрация драйвера (заглушка - probe через platform device)

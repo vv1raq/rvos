@@ -107,16 +107,15 @@ pub fn tlmm_setup_console_uart() -> Result<(), DriverError> {
 }
 
 /// Настройка пинов дисплея (Poco X4 Pro / SM6375)
-/// GPIO назначение (примерное, нужно уточнить по board DTB):
-/// - DISP_RESET: GPIO output, active low (обычно GPIO 90-100 диапазон)
-/// - DISP_TE: GPIO input, interrupt on rising edge (TE pin)
-/// - DSI_TE: иногда выделенный TE pin на DSI контроллере
+/// Значения из DTBO (vendor_boot.img + dtbo.img):
+/// - DISP_RESET: GPIO 59 (0x3b), active low, no pull, 2mA
+/// - DISP_TE: GPIO 23 (0x17), input, pull up, TE interrupt
 pub fn tlmm_setup_display_panel() -> Result<(), DriverError> {
-    // GPIO номера для Poco X4 Pro (SM6375) — ТОЧНЫЕ ЗНАЧЕНИЯ ЗАВИСЯТ ОТ BOARD DTB!
-    // Нужно проверить в arch/arm64/boot/dts/qcom/sm6375.dtsi или board-specific DTB
-    // Примерные значения (НУЖНО ПРОВЕРИТЬ В DTB):
-    const DISP_RESET_GPIO: u32 = 90;   // Пример: GPIO 90 = DISP_RESET (output, active low)
-    const DISP_TE_GPIO: u32 = 91;      // Пример: GPIO 91 = DISP_TE (input, TE signal)
+    // GPIO номера из DTBO (dtbo.img):
+    // qcom,platform-reset-gpio = <0x3b 0x02 0x00>  -> GPIO 59 (0x3b), active low
+    // qcom,platform-te-gpio = <0xffffffff 0x17 0x00>  -> GPIO 23 (0x17)
+    const DISP_RESET_GPIO: u32 = 59;  // GPIO 59 (0x3b) = DISP_RESET (active low)
+    const DISP_TE_GPIO: u32 = 23;     // GPIO 23 (0x17) = DISP_TE (input, TE signal)
     
     // DISP_RESET: output, active low, no pull, 2mA drive
     // Active low = при 0 - ресет, при 1 - нормальная работа
@@ -128,20 +127,20 @@ pub fn tlmm_setup_display_panel() -> Result<(), DriverError> {
     // Инициализация: держим reset активным (low) на старте
     tlmm_gpio_write(DISP_RESET_GPIO, false)?; // Assert reset (low)
     
-    kprintln!("tlmm: display panel pins configured (RESET={}, TE={})", DISP_RESET_GPIO, DISP_TE_GPIO);
+    kprintln!("tlmm: display panel pins configured (RESET=GPIO{}, TE=GPIO{})", DISP_RESET_GPIO, DISP_TE_GPIO);
     Ok(())
 }
 
 /// Выполнить hard reset панели (active low reset)
 pub fn panel_reset_sequence() -> Result<(), DriverError> {
-    const DISP_RESET_GPIO: u32 = 90;
+    const DISP_RESET_GPIO: u32 = 59;  // GPIO 59 (0x3b) from DTBO
     
     // Assert reset (low)
-    tlmm_gpio_write(90, false)?;
+    tlmm_gpio_write(DISP_RESET_GPIO, false)?;
     udelay(10_000); // 10 ms assert
     
     // Deassert reset (high)
-    tlmm_gpio_write(90, true)?;
+    tlmm_gpio_write(DISP_RESET_GPIO, true)?;
     udelay(5_000); // 5 ms recovery
     
     Ok(())
@@ -150,8 +149,8 @@ pub fn panel_reset_sequence() -> Result<(), DriverError> {
 /// Настройка TE pin для прерывания (vsync синхронизация)
 /// TE pin может быть как GPIO, так и выделенным DSI TE pin
 pub fn tlmm_setup_te_interrupt() -> Result<(), DriverError> {
-    // Если TE через GPIO:
-    const DISP_TE_GPIO: u32 = 91;
+    // GPIO 23 (0x17) from DTBO: qcom,platform-te-gpio = <0xffffffff 0x17 0x00>
+    const DISP_TE_GPIO: u32 = 23;  // GPIO 23 (0x17) from DTBO
     
     // Настройка прерывания на rising edge (TE signal)
     // GPIO_INT регистр: настройка типа прерывания
@@ -163,7 +162,7 @@ pub fn tlmm_setup_te_interrupt() -> Result<(), DriverError> {
     // Для TE (vsync) обычно rising edge
     let int_cfg = 0x2; // rising edge
     unsafe {
-        core::ptr::write_volatile((base + 91 * 0x10000 + 0x000C) as *mut u32, int_cfg);
+        core::ptr::write_volatile((base + DISP_TE_GPIO as usize * 0x10000 + 0x000C) as *mut u32, int_cfg);
     }
     
     kprintln!("tlmm: TE interrupt configured on GPIO {}", DISP_TE_GPIO);

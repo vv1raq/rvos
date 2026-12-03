@@ -249,20 +249,28 @@ pub mod panel_power {
         }
     }
 
-    /// DSI panel power rail IDs (from device tree regulator nodes)
+    /// DSI panel power rail IDs (from device tree regulator nodes).
     /// These IDs MUST match the regulator indices in the device tree.
-    /// For SM6375/Poco X4 Pro (Samsung E4 AMOLED):
-    pub const VCI_BUCK_ID: u8 = 2;    // VCI supply (panel logic/interface)
-    pub const VDDIO_LDO_ID: u8 = 5;   // VDDIO (interface supply)
-    pub const VDD_BUCK_ID: u8 = 3;    // VDD (panel core)
-    pub const AVDD_LDO_ID: u8 = 6;    // AVDD (analog supply)
-    pub const VDDIO_LDO_ID_2: u8 = 7; // Additional VDDIO if needed
+    /// For SM6375/Poco X4 Pro (Samsung E4 AMOLED) from DTBO:
+    /// - VDD (core): BUCK 3, 3.0V (phandle 0x14)
+    /// - VCI (panel logic/interface): BUCK 2, 2.85V (phandle 0x??)
+    /// - VDDIO (interface): LDO 5, 1.8V (phandle 0x15)
+    /// - AVDD (analog supply): LDO 6, 3.0V (phandle 0x3f)
+    /// - VDDIO_2 (additional): LDO 7, 1.8V (phandle 0x15)
+    /// - LAB/IBB: 4.5V (shared LDO 7 or separate)
+    pub const VCI_BUCK_ID: u8 = 2;    // VCI supply (panel logic/interface) - 2.85V
+    pub const VDDIO_LDO_ID: u8 = 5;   // VDDIO (interface supply) - 1.8V (phandle 0x15)
+    pub const VDD_BUCK_ID: u8 = 3;    // VDD (panel core) - 3.0V (phandle 0x14)
+    pub const AVDD_LDO_ID: u8 = 6;    // AVDD (analog supply) - 3.0V (phandle 0x3f)
+    pub const VDDIO_LDO_ID_2: u8 = 7; // Additional VDDIO if needed - 1.8V
+    pub const LAB_IBB_LDO_ID: u8 = 7; // LAB/IBB 4.5V (shared with VDDIO_2 or separate)
 
-    /// Target voltages in mV (from panel spec / device tree)
+    /// Target voltages in mV (from panel spec / device tree / DTBO)
     pub const VCI_VOLTAGE_MV: u16 = 2850;    // VCI: 2.85V
     pub const VDDIO_VOLTAGE_MV: u16 = 1800;  // VDDIO: 1.8V
-    pub const VDD_VOLTAGE_MV: u16 = 3300;    // VDD: 3.3V
-    pub const AVDD_VOLTAGE_MV: u16 = 5500;   // AVDD: 5.5V (for AMOLED)
+    pub const VDD_VOLTAGE_MV: u16 = 3000;    // VDD: 3.0V (not 3.3V!)
+    pub const AVDD_VOLTAGE_MV: u16 = 3000;   // AVDD: 3.0V (not 5.5V!)
+    pub const LAB_IBB_VOLTAGE_MV: u16 = 4500; // LAB/IBB: 4.5V
 
     /// Delay after enabling rail (microseconds)
     const RAIL_ENABLE_DELAY_US: u64 = 5000; // 5ms
@@ -274,33 +282,34 @@ pub mod panel_power {
         let sid = pmic_sid()?;
         crate::kprintln!("panel: enabling display power rails...");
 
-        // 1. VDD (core supply) - BUCK
-        // Voltage: 3.3V
-        pmic_buck_set_voltage(3, 3300)?;
+        // 1. VDD (core supply) - BUCK 3
+        // Voltage: 3.0V (from DTBO: 0x2dc6c0 = 3000mV)
+        pmic_buck_set_voltage(3, 3000)?;
         pmic_buck_enable(3, true)?;
         udelay(5000);
-        crate::kprintln!("panel: VDD (BUCK 3) enabled @ 3300mV");
+        crate::kprintln!("panel: VDD (BUCK 3) enabled @ 3000mV");
 
-        // 2. VCI (panel logic/interface) - BUCK or LDO
+        // 2. VCI (panel logic/interface) - BUCK 2
         // Voltage: 2.85V
         pmic_buck_set_voltage(2, 2850)?;
         pmic_buck_enable(2, true)?;
         udelay(5000);
         crate::kprintln!("panel: VCI (BUCK 2) enabled @ 2850mV");
 
-        // 3. VDDIO (interface) - LDO
+        // 3. VDDIO (interface) - LDO 5
         pmic_ldo_set_voltage(5, 1800)?;
         pmic_ldo_enable(5, true)?;
         udelay(5000);
         crate::kprintln!("panel: VDDIO (LDO 5) enabled @ 1800mV");
 
-        // 4. AVDD (analog supply for AMOLED) - LDO
-        pmic_ldo_set_voltage(6, 5500)?;
+        // 4. AVDD (analog supply for AMOLED) - LDO 6
+        // Voltage: 3.0V (from DTBO: 0x2dc6c0 = 3000mV)
+        pmic_ldo_set_voltage(6, 3000)?;
         pmic_ldo_enable(6, true)?;
         udelay(5000);
-        crate::kprintln!("panel: AVDD (LDO 6) enabled @ 5500mV");
+        crate::kprintln!("panel: AVDD (LDO 6) enabled @ 3000mV");
 
-        // 4. Additional VDDIO if needed
+        // 5. Additional VDDIO if needed (LDO 7)
         pmic_ldo_set_voltage(7, 1800)?;
         pmic_ldo_enable(7, true)?;
         udelay(5000);

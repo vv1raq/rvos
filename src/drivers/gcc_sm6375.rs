@@ -74,6 +74,16 @@ pub mod clk_id {
     pub const GPLL0: u32 = 0x7000;
     pub const GPLL0_OUT_MAIN: u32 = 0x7001;
     pub const GPLL0_OUT_AUX: u32 = 0x7002;
+
+    // MDSS/DPU clocks (Display)
+    pub const MDSS_MDP: u32 = 0x8000;
+    pub const MDSS_AHB: u32 = 0x8001;
+    pub const MDSS_AXI: u32 = 0x8002;
+    pub const MDSS_VSYNC: u32 = 0x8003;
+    pub const DSI_CLK: u32 = 0x8004;
+    pub const DSI_PCLK: u32 = 0x8005;
+    pub const DSI_BYTE_CLK: u32 = 0x8006;
+    pub const DSI_PHY_CLK: u32 = 0x8007;
 }
 
 // PLL IDs

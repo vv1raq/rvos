@@ -42,6 +42,16 @@ pub mod clk_id {
     pub const GPU_CX: u32 = 0x1000;      // gpu_cx_clk
     pub const GPU_GX: u32 = 0x1001;      // gpu_gx_clk
     
+    // MDSS/DPU clocks (Display)
+    pub const MDSS_MDP: u32 = 0x8000;    // mdp_clk
+    pub const MDSS_AHB: u32 = 0x8001;    // ahb_clk
+    pub const MDSS_AXI: u32 = 0x8002;    // axi_clk
+    pub const MDSS_VSYNC: u32 = 0x8003;  // vsync_clk
+    pub const DSI_CLK: u32 = 0x8004;     // dsi_clk
+    pub const DSI_PCLK: u32 = 0x8005;    // dsi_pclk
+    pub const DSI_BYTE_CLK: u32 = 0x8006; // dsi_byte_clk
+    pub const DSI_PHY_CLK: u32 = 0x8007;  // dsi_phy_clk
+    
     // GCC clocks
     pub const GCC_TCXO: u32 = 0x00;      // bi_tcxo
     pub const GCC_TCXO_AO: u32 = 0x01;   // bi_tcxo_ao
@@ -96,6 +106,15 @@ pub fn verify_clock_tree() -> Result<(), DriverError> {
     
     // GPU clocks (Adreno 619)
     for &id in &[clk_id::GPU_CX, clk_id::GPU_GX] {
+        ensure_clk_enabled(id)?;
+    }
+    
+    // MDSS/DPU clocks (Display)
+    for &id in &[
+        clk_id::MDSS_MDP, clk_id::MDSS_AHB, clk_id::MDSS_AXI,
+        clk_id::MDSS_VSYNC, clk_id::DSI_CLK, clk_id::DSI_PCLK,
+        clk_id::DSI_BYTE_CLK, clk_id::DSI_PHY_CLK,
+    ] {
         ensure_clk_enabled(id)?;
     }
     

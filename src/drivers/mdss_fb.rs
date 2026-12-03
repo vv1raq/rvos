@@ -706,6 +706,12 @@ fn dcs_read_display_id() -> Option<u32> {
 fn panel_init_sequence_samsung_e4() {
     crate::kprintln!("mdss: panel init sequence (Samsung E4 AMOLED)...");
     
+    // 0. Hardware reset via GPIO (active low)
+    if let Err(e) = crate::drivers::pinmux::panel_reset_sequence() {
+        crate::kprintln!("mdss: panel reset failed: {:?}", e);
+    }
+    udelay(5_000); // 5 ms after hardware reset
+    
     // 1. Soft Reset — сброс панели в начальное состояние
     dcs_send_simple(dcs_cmd::SOFT_RESET);
     udelay(20_000); // 20 ms delay после soft reset (по спецификации DCS)
@@ -754,6 +760,13 @@ fn init_panel_mipi_dcs() {
     }
     
     crate::kprintln!("mdss: panel init starting...");
+    
+    // 0. Configure display panel GPIO pins (reset, TE)
+    if let Err(e) = crate::drivers::pinmux::tlmm_setup_display_panel() {
+        crate::kprintln!("mdss: panel GPIO setup failed: {:?}", e);
+    }
+    // TE interrupt setup (optional, for vsync sync)
+    let _ = crate::drivers::pinmux::tlmm_setup_te_interrupt();
     
     // Полная init последовательность
     panel_init_sequence_samsung_e4();

@@ -17,6 +17,7 @@ pub mod ufs_phy_qmp_v4;
 pub mod vibro;
 pub mod clock_verify;
 pub mod adreno;
+pub mod mdss_fb;
 
 use crate::platform::DriverError;
 
@@ -51,6 +52,8 @@ pub fn register_all_drivers() -> Result<(), DriverError> {
     early_write("[DRV_REG] ufs done\n");
     adreno::register_driver()?;
     early_write("[DRV_REG] adreno done\n");
+    mdss_fb::register_driver()?;
+    early_write("[DRV_REG] mdss_fb done\n");
     // QEMU virt drivers
     pl011_drv::register_driver()?;
     early_write("[DRV_REG] pl011 done\n");

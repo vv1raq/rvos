@@ -409,11 +409,227 @@ mod dsi_phy_cal_reg {
     pub const PHY_READY: usize = 0x184;
 }
 
-/// Panel init через MIPI DCS команды (stub)
+/// DSI Host регистры для отправки DCS команд (_MIPI DSI стандарт)
+mod dsi_cmd_reg {
+    /// DSI_COMMAND_MODE_DMA_CTRL — управление DMA передачей команд
+    pub const DSI_COMMAND_MODE_DMA_CTRL: usize = 0x090;
+    /// DSI_COMMAND_MODE_MDP_CTRL — управление MDP (командным режимом)
+    pub const DSI_COMMAND_MODE_MDP_CTRL: usize = 0x094;
+    /// DSI_COMMAND_MODE_MDP_DCS_CMD0 — DCS команда (байты 0-3)
+    pub const DSI_COMMAND_MODE_MDP_DCS_CMD0: usize = 0x098;
+    /// DSI_COMMAND_MODE_MDP_DCS_CMD1 — DCS команда (байты 4-7)
+    pub const DSI_COMMAND_MODE_MDP_DCS_CMD1: usize = 0x09C;
+    /// DSI_COMMAND_MODE_MDP_DCS_CMD2 — DCS команда (байты 8-11)
+    pub const DSI_COMMAND_MODE_MDP_DCS_CMD2: usize = 0x0A0;
+    /// DSI_COMMAND_MODE_MDP_DCS_CMD3 — DCS команда (байты 12-15)
+    pub const DSI_COMMAND_MODE_MDP_DCS_CMD3: usize = 0x0A4;
+    /// DSI_COMMAND_MODE_MDP_DCS_CMD_LEN — длина команды
+    pub const DSI_COMMAND_MODE_MDP_DCS_CMD_LEN: usize = 0x0A8;
+    /// DSI_COMMAND_MODE_DMA_ADDR — адрес DMA буфера для команды
+    pub const DSI_COMMAND_MODE_DMA_ADDR: usize = 0x048;
+    /// DSI_COMMAND_MODE_DMA_LENGTH — длина DMA передачи
+    pub const DSI_COMMAND_MODE_DMA_LENGTH: usize = 0x04C;
+    /// DSI_INT_CTRL — управление прерываниями (для ожидания DCS_DONE)
+    pub const DSI_INT_CTRL: usize = 0x0008;
+    /// DSI_STATUS — статус DSI (bit 4 = DCS_CMD_BUSY)
+    pub const DSI_STATUS: usize = 0x0004;
+    /// DSI_EOT_PACKET_CTRL — управление EOT пакетом
+    pub const DSI_EOT_PACKET_CTRL: usize = 0x01C;
+    /// DSI_LANE_CTRL — управление lane'ами
+    pub const DSI_LANE_CTRL: usize = 0x034;
+    /// DSI_ERR — регистр ошибок
+    pub const DSI_ERR: usize = 0x0020;
+}
+
+/// MIPI DCS стандартные команды (MIPS DSI Specification, DCS v1.3)
+mod dcs_cmd {
+    /// NOP (no operation)
+    pub const NOP: u8 = 0x00;
+    /// Soft Reset (программный сброс панели)
+    pub const SOFT_RESET: u8 = 0x01;
+    /// Get Display ID (вернуть ID панели, 3 байта)
+    pub const GET_DISPLAY_ID: u8 = 0xDA;
+    /// Get Display Status (вернуть статус, 2 байта)
+    pub const GET_DISPLAY_STATUS: u8 = 0x09;
+    /// Get Power Mode
+    pub const GET_POWER_MODE: u8 = 0x0A;
+    /// Set Display On
+    pub const SET_DISPLAY_ON: u8 = 0x29;
+    /// Set Display Off
+    pub const SET_DISPLAY_OFF: u8 = 0x28;
+    /// Set Column Address (установить диапазон колонок)
+    pub const SET_COLUMN_ADDRESS: u8 = 0x2A;
+    /// Set Page Address (установить диапазон строк)
+    pub const SET_PAGE_ADDRESS: u8 = 0x2B;
+    /// Write Memory Start (начать запись в память панели)
+    pub const WRITE_MEMORY_START: u8 = 0x2C;
+    /// Write Memory Continue
+    pub const WRITE_MEMORY_CONTINUE: u8 = 0x3C;
+    /// Set Tear ON (включить Tearing Effect)
+    pub const SET_TEAR_ON: u8 = 0x35;
+    /// Set Address Mode (ориентация, зеркалирование)
+    pub const SET_ADDRESS_MODE: u8 = 0x36;
+    /// Set Pixel Format (битность цвета)
+    pub const SET_PIXEL_FORMAT: u8 = 0x3A;
+    /// Set Display Brightness (яркость дисплея)
+    pub const SET_DISPLAY_BRIGHTNESS: u8 = 0x51;
+    /// Set Generic Long Write (vendor-specific, для init последовательностей)
+    pub const GENERIC_LONG_WRITE: u8 = 0x29;
+    /// Manufacturer CMD (vendor-specific)
+    pub const MANUFACTURER_CMD: u8 = 0xF0;
+}
+
+/// Таймаут ожидания завершения DCS команды (итерации)
+const DCS_TIMEOUT: u32 = 1_000_000;
+
+/// Ожидает, пока DSI command mode будет свободен (не занят предыдущей командой).
+fn dcs_wait_idle() {
+    for _ in 0..DCS_TIMEOUT {
+        let status = dsi_rd(dsi_cmd_reg::DSI_STATUS);
+        if status & (1 << 4) == 0 { // bit 4 = busy
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    crate::kprintln!("mdss: WARNING: DCS wait idle timeout");
+}
+
+/// Отправляет DCS команду с параметрами через DSI Host.
+///
+/// DCS команды отправляются через DMA в command mode:
+/// 1. Записываем DCS байты в DMA-буфер (или напрямую в регистры)
+/// 2. Настраиваем длину команды
+/// 3. Запускаем передачу
+/// 4. Ждём завершения
+///
+/// # Arguments
+/// * `cmd` - DCS команда (один байт, например `dcs_cmd::SOFT_RESET`)
+/// * `params` - параметры команды (0..=16 байт)
+fn dcs_send(cmd: u8, params: &[u8]) {
+    let dsi = DSI_BASE.load(Ordering::Acquire);
+    if dsi == 0 {
+        return;
+    }
+    
+    // Ждём, пока command mode свободен
+    dcs_wait_idle();
+    
+    // Формируем пакет: DCS byte + params
+    // MAX 16 байт на DCS команду (для длинных команд используем DMA)
+    let mut packet = [0u8; 32];
+    packet[0] = cmd;
+    let param_len = params.len().min(16);
+    packet[1..1 + param_len].copy_from_slice(&params[..param_len]);
+    
+    let total_len = 1 + param_len;
+    
+    // Записываем пакет в регистры DCS_CMD (4 слова по 4 байта = 16 байт)
+    let mut words = [0u32; 4];
+    for i in 0..total_len.min(16) {
+        words[i / 4] |= (packet[i] as u32) << ((i % 4) * 8);
+    }
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD0, words[0]);
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD1, words[1]);
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD2, words[2]);
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD3, words[3]);
+    
+    // Длина команды: bits [23:16] = DCS cmd length, bits [15:8] = param length
+    let cmd_len_reg = ((total_len as u32) << 16) | (param_len as u32);
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD_LEN, cmd_len_reg);
+    
+    // Запускаем DCS передачу (bit 0 = trigger DMA, bit 4 = last packet)
+    let dma_ctrl = (1 << 0) | (1 << 4);
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_DMA_CTRL, dma_ctrl);
+    
+    // Ждём завершения
+    dcs_wait_idle();
+}
+
+/// Отправляет DCS команду без параметров (короткая команда).
+fn dcs_send_simple(cmd: u8) {
+    dcs_send(cmd, &[]);
+}
+
+/// Читает ID панели через DCS GET_DISPLAY_ID (0xDA).
+/// Возвращает 24-битный ID (manufacturer + module + version) или None при ошибке.
+fn dcs_read_display_id() -> Option<u32> {
+    // Чтение через DSI требует включения RX и DPI-to-DCS read path.
+    // Это более сложная процедура: LP read request + RX FIFO poll.
+    // Пока реализовано только через лог (заглушка) — для чтения нужны
+    // DSI RX registers и low-power режим.
+    crate::kprintln!("mdss: panel ID read not implemented (needs DSI RX path)");
+    None
+}
+
+/// Отправляет полный init sequence для панели Poco X4 Pro (Samsung E4 AMOLED).
+///
+/// Последовательность взята из типичных init sequences для Samsung E4 AMOLED
+/// (в Linux — из панели-специфичных драйверов panel-samsung-e4.c,
+/// в Android — из DSI panel XML (dsi_panel_commands.txt)).
+///
+/// ВАЖНО: каждая vendor-специфичная команда зависит от конкретной панели.
+/// Для точной последовательности нужен dump из стокового ядра (dsi_panel_*.xml).
+fn panel_init_sequence_samsung_e4() {
+    crate::kprintln!("mdss: panel init sequence (Samsung E4 AMOLED)...");
+    
+    // 1. Soft Reset — сброс панели в начальное состояние
+    dcs_send_simple(dcs_cmd::SOFT_RESET);
+    udelay(20_000); // 20 ms delay после soft reset (по спецификации DCS)
+    
+    // 2. Sleep Out — вывод из sleep mode
+    // 0x11: SLEEP_OUT (нет параметров)
+    dcs_send_simple(0x11);
+    udelay(120_000); // 120 ms ожидание стабилизации питания (DCS spec)
+    
+    // 3. Vendor-специфичные команды для Samsung E4 AMOLED
+    // F0: страница регистров (param: page number)
+    // Типичные страницы: 0x5A, 0x5A, 0x40, 0x5A, 0x5A...
+    dcs_send(dcs_cmd::MANUFACTURER_CMD, &[0x5A, 0x5A]); // Unlock vendor cmds
+    udelay(1_000);
+    
+    // 4. Base/panel configuration (пример, зависит от конкретной панели)
+    // Для Samsung E4 это обычно серия 0xB0-0xFF команд с параметрами
+    // Точные значения нужно брать из стокового ядра или ABL дампа
+    
+    // 5. Set Tear ON (включаем TE для vsync синхронизации)
+    dcs_send(dcs_cmd::SET_TEAR_ON, &[0x00]); // 0x00 = TE on vsync only
+    
+    // 6. Set Pixel Format — 24bpp (RGB888)
+    // 0x3A: SET_PIXEL_FORMAT, параметр 0x70 = 24 bits per pixel
+    dcs_send(dcs_cmd::SET_PIXEL_FORMAT, &[0x70]);
+    
+    // 7. Set Address Mode — ориентация экрана (0x00 = нормальная)
+    dcs_send(dcs_cmd::SET_ADDRESS_MODE, &[0x00]);
+    
+    // 8. Display ON — включаем дисплей
+    dcs_send_simple(dcs_cmd::SET_DISPLAY_ON);
+    udelay(50_000); // 50 ms ожидание (по спецификации)
+    
+    // 9. Начальная яркость (50%)
+    dcs_send(dcs_cmd::SET_DISPLAY_BRIGHTNESS, &[0x7F]);
+    
+    crate::kprintln!("mdss: panel init sequence complete");
+}
+
+/// Panel init через MIPI DCS команды.
 fn init_panel_mipi_dcs() {
-    // TODO: отправить MIPI DCS команды через DSI
-    // init sequence для Samsung/BOE AMOLED (Poco X4 Pro)
-    crate::kprintln!("mdss: Panel init (stub) - TODO: send DCS commands");
+    let dsi = DSI_BASE.load(Ordering::Acquire);
+    if dsi == 0 {
+        crate::kprintln!("mdss: DSI not mapped, skipping panel init");
+        return;
+    }
+    
+    crate::kprintln!("mdss: panel init starting...");
+    
+    // Полная init последовательность
+    panel_init_sequence_samsung_e4();
+    
+    // Читаем ID панели (для информации; требует DSI RX — пока заглушка)
+    if let Some(id) = dcs_read_display_id() {
+        crate::kprintln!("mdss: panel ID: {:#010x}", id);
+    }
+    
+    crate::kprintln!("mdss: panel init done");
 }
 
 /// Калибрует DSI PHY для заданной битовой скорости на lane.

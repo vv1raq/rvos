@@ -91,6 +91,15 @@ mod dsi_reg {
     pub const DSI_PHY_TIMING_2: usize = 0x00C8;
     pub const DSI_PHY_TIMING_3: usize = 0x00CC;
     pub const DSI_PHY_TIMING_4: usize = 0x00D0;
+    
+    // DSI RX registers (для LP read / RX FIFO)
+    pub const DSI_RX_FIFO: usize = 0x00E0;
+    pub const DSI_RX_FIFO_STATUS: usize = 0x00E4;
+    pub const DSI_RX_FIFO_PKTHDR: usize = 0x00E8;
+    pub const DSI_RX_PKT_HDR: usize = 0x00EC;
+    pub const DSI_RX_PKT_PAYLOAD: usize = 0x00F0;
+    pub const DSI_RX_INT_CTRL_HOST: usize = 0x00F4;
+    pub const DSI_RX_INT_STATUS_HOST: usize = 0x00F8;
 }
 
 static MDSS_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -439,6 +448,19 @@ mod dsi_cmd_reg {
     pub const DSI_LANE_CTRL: usize = 0x034;
     /// DSI_ERR — регистр ошибок
     pub const DSI_ERR: usize = 0x0020;
+    
+    /// RX registers (для LP read / RX FIFO) - 0x140+
+    pub const DSI_RX_FIFO: usize = 0x140;
+    pub const DSI_RX_FIFO_STATUS: usize = 0x144;
+    pub const DSI_RX_FIFO_PKTHDR: usize = 0x148;
+    pub const DSI_RX_PKT_HDR: usize = 0x14C;
+    pub const DSI_RX_PKT_PAYLOAD: usize = 0x150;
+    pub const DSI_RX_INT_CTRL: usize = 0x154;
+    pub const DSI_RX_INT_STATUS: usize = 0x158;
+    /// DSI_BTA_CTRL — Bus Turn Around control (для RX)
+    pub const DSI_BTA_CTRL: usize = 0x01C;
+    /// DSI_HOST_CONFIG — конфигурация хоста для RX
+    pub const DSI_HOST_CONFIG: usize = 0x004;
 }
 
 /// MIPI DCS стандартные команды (MIPS DSI Specification, DCS v1.3)
@@ -551,14 +573,126 @@ fn dcs_send_simple(cmd: u8) {
 }
 
 /// Читает ID панели через DCS GET_DISPLAY_ID (0xDA).
-/// Возвращает 24-битный ID (manufacturer + module + version) или None при ошибке.
+/// Реализует MIPI DSI LP read sequence:
+/// 1. Switch DSI to LP mode for read
+/// 2. Send DCS read request (MAX_RETURN_PACKET_SIZE = 3 bytes for GET_DISPLAY_ID)
+/// 3. BTA (Bus Turn Around) - host yields bus to device
+/// 3. Poll RX FIFO for response
+/// 4. Parse DCS response (3 bytes: manufacturer + module + version)
 fn dcs_read_display_id() -> Option<u32> {
-    // Чтение через DSI требует включения RX и DPI-to-DCS read path.
-    // Это более сложная процедура: LP read request + RX FIFO poll.
-    // Пока реализовано только через лог (заглушка) — для чтения нужны
-    // DSI RX registers и low-power режим.
-    crate::kprintln!("mdss: panel ID read not implemented (needs DSI RX path)");
-    None
+    let dsi = DSI_BASE.load(Ordering::Acquire);
+    if dsi == 0 {
+        crate::kprintln!("mdss: DSI not mapped, cannot read panel ID");
+        return None;
+    }
+    
+    crate::kprintln!("mdss: Reading panel ID via DCS 0xDA...");
+    
+    // 1. Configure RX path
+    // Enable RX FIFO
+    let dsi_base = DSI_BASE.load(Ordering::Acquire);
+    if dsi_base == 0 {
+        return None;
+    }
+    
+    // Configure RX FIFO watermark (1 packet)
+    dsi_wr(dsi_cmd_reg::DSI_RX_FIFO_STATUS, 0x1); // watermark = 1 packet
+    
+    // Enable RX interrupts
+    dsi_wr(dsi_cmd_reg::DSI_RX_INT_CTRL, 0x01); // Enable RX done interrupt
+    
+    // 1. Send DCS read request for GET_DISPLAY_ID (0xDA)
+    // MAX_RETURN_PACKET_SIZE = 3 (manufacturer + module + version)
+    // DCS command: 0xDA, params: 0x03 (max return packet size)
+    let cmd = dcs_cmd::GET_DISPLAY_ID;
+    let params = [0x03]; // max return packet size = 3 bytes
+    
+    // 1. Wait for command mode to be idle
+    dcs_wait_idle();
+    
+    // 2. Prepare RX FIFO
+    // Enable RX FIFO
+    let dsi_base = DSI_BASE.load(Ordering::Acquire);
+    if dsi_base == 0 {
+        return None;
+    }
+    
+    // Clear RX FIFO
+    dsi_wr(dsi_cmd_reg::DSI_RX_FIFO_STATUS, 0x0);
+    udelay(10);
+    
+    // 2. Send DCS read request via command mode
+    // For read commands, we use command mode with MAX_RETURN_PACKET_SIZE
+    // DSI_HOST_CONFIG: set for read mode
+    dsi_wr(dsi_cmd_reg::DSI_HOST_CONFIG, 0x00000001); // RX enable
+    
+    // Prepare read command packet
+    // DCS command: 0xDA (GET_DISPLAY_ID), param: max_return_pkt = 3
+    let cmd = dcs_cmd::GET_DISPLAY_ID;
+    let params = [0x03]; // max return packet size = 3 bytes
+    
+    dcs_wait_idle();
+    
+    let dsi_base = DSI_BASE.load(Ordering::Acquire);
+    let mut words = [0u32; 4];
+    words[0] = (dcs_cmd::GET_DISPLAY_ID as u32) | (0x03u32 << 8); // cmd + param
+    
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD0, words[0]);
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD1, words[1]);
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD2, words[2]);
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD3, words[3]);
+    
+    // Command length: 1 byte cmd + 1 byte param = 2 bytes
+    let cmd_len_reg = (2u32 << 16) | (1u32 << 8); // (total_len<<16) | (param_len<<8)
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD_LEN, cmd_len_reg);
+    
+    // Enable RX path and BTA
+    // DSI_HOST_CONFIG: bit 0 = RX enable, bit 1 = BTA enable
+    dsi_wr(dsi_cmd_reg::DSI_HOST_CONFIG, 0x00000003); // RX_EN | BTA_EN
+    
+    // Trigger command with BTA (bit 1 = BTA enable for read)
+    let dma_ctrl = (1 << 0) | (1 << 1) | (1 << 4); // trigger + BTA + last
+    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_DMA_CTRL, dma_ctrl);
+    
+    // Wait for BTA completion (bus turn around to device)
+    udelay(100);
+    
+    // Wait for RX data (poll RX FIFO)
+    let mut rx_data = [0u8; 4];
+    let mut bytes_received = 0;
+    
+    for _ in 0..10000 {
+        let rx_status = dsi_rd(dsi_cmd_reg::DSI_RX_FIFO_STATUS);
+        let word_count = rx_status & 0x3F; // bits [5:0] = word count
+        
+        if word_count > 0 {
+            // Read from RX FIFO
+            let word = dsi_rd(dsi_cmd_reg::DSI_RX_FIFO);
+            rx_data[bytes_received] = (word & 0xFF) as u8;
+            bytes_received += 1;
+            
+            // Check if we have all 3 bytes (manufacturer + module + version)
+            if bytes_received >= 3 {
+                break;
+            }
+        }
+        udelay(100);
+    }
+    
+    if bytes_received >= 3 {
+        // Parse 3-byte display ID: manufacturer (1 byte) + module (1 byte) + version (1 byte)
+        let manufacturer = rx_data[0] as u32;
+        let module = rx_data[1] as u32;
+        let version = rx_data[2] as u32;
+        
+        let id = (manufacturer << 16) | (module << 8) | version;
+        crate::kprintln!("mdss: panel ID read: manufacturer=0x{:02X}, module=0x{:02X}, version=0x{:02X} => {:#010x}", 
+                         manufacturer, rx_data[1], rx_data[2], id);
+        Some(id)
+    } else {
+        crate::kprintln!("mdss: panel ID read timeout or incomplete (got {} bytes)", bytes_received);
+        None
+    }
 }
 
 /// Отправляет полный init sequence для панели Poco X4 Pro (Samsung E4 AMOLED).

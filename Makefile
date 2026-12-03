@@ -45,7 +45,7 @@ run-el2: build initramfs
 > $(QEMU) -machine $(MACH),virtualization=on
 
 # Репетиция телефонного пути: fake DTB в форме SM6375 (geni-console, WDT,
-# GCC/SPMI/UFS с runtime-мэппингом MMIO, no-map резерв). См. gen_fake_dtb.py.
+# GCC/SPMI/UFS с runtime-мэппингом MMIO, no-map резерв). См. tools/gen_fake_dtb.py.
 run-dtb: build initramfs
 > qemu-system-aarch64 -machine virt,gic-version=3 -cpu max -m 512M -smp 4 -serial stdio -initrd $(INITRD) -kernel $(BIN) -dtb fake_sm6375.dtb
 

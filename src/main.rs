@@ -155,12 +155,12 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     smp::init_boot_cpu();
     let info = fdt::parse(dtb);
 
-    // Отключаем APSS watchdog до любых потенциально зависающих действий
-    // (на QEMU virt узла нет — skip).
-    if let Some(w) = info.as_ref().and_then(|i| i.wdt) {
-        wdt::disable(w);
-        crate::drivers::vibro::indicate(crate::drivers::vibro::BootStage::WdtOff);
-    }
+    // TEMPORARILY DISABLED: Отключаем APSS watchdog — доступ к регистрам APSS WDT
+    // из EL1 на SM6375 блокируется гипервизором (Gunyah/QHEE), вызывает Bus Hang.
+    // if let Some(w) = info.as_ref().and_then(|i| i.wdt) {
+    //     wdt::disable(w);
+    //     crate::drivers::vibro::indicate(crate::drivers::vibro::BootStage::WdtOff);
+    // }
 
     let uart = info.as_ref().and_then(|i| i.pl011).map(|base| {
         let u = uart::Pl011::new(base);
@@ -181,12 +181,16 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         crate::console::emergency_write(b"driver registration failed\n");
         let _ = e; // suppress unused warning
     }
-    // GENI SE UART — консоль реального железа (SM6375), ранний вывод
-    if let Some(g) = info.as_ref().and_then(|i| i.geni_uart) {
-        crate::drivers::geni_uart::early_init(g);
-    }
+    // TEMPORARILY DISABLED: GENI SE UART early_init — такты QUPv3/GENI могут быть
+    // выключены ABL до запуска gcc_sm6375, MMIO-обращение вешает AHB-шину.
+    // if let Some(g) = info.as_ref().and_then(|i| i.geni_uart) {
+    //     crate::drivers::geni_uart::early_init(g);
+    // }
 
-    console::init(uart, info.as_ref().and_then(|i| i.geni_uart));
+    // TEMPORARILY DISABLED: GENI UART передаем в console::init только после
+    // platform_drivers_init() (где поднимутся такты через gcc_sm6375).
+    // Пока используем только PL011 (QEMU) или emergency_write.
+    console::init(uart, None);
 
     // QEMU virt exposes fw_cfg (0x0902_0000) and, with `-device ramfb`, a
     // linear framebuffer. Configure it before the MMU is on; the surface lives

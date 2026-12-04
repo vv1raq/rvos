@@ -317,6 +317,8 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     // Ядро завершает низкоуровневую инициализацию и передаёт управление
     // первой пользовательской программе — init (PID 1). Дальше ОС живёт в EL0:
     // init запускает сервисы/тесты/оболочку через sys_spawn и ждёт их через sys_wait.
+    crate::kprintln!("BOOT: attempting to spawn init from initramfs...");
+    crate::initramfs::list(); // debug: list all files in initramfs
     let init = must(proc::spawn("init", 6, 0), "init");
     kprintln!(
         "BOOT kernel ready: init pid={}, timer 100 Hz, CPUs online={}",

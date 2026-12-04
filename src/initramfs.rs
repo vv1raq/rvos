@@ -158,22 +158,21 @@ fn try_load_from_ufs() -> bool {
     true
 }
 
-/// Инициализация: пробует UFS ESP, затем DTB /chosen, затем RAM.
+/// Инициализация: пробует DTB /chosen (bootloader-provided initramfs для текущего slot),
+/// затем UFS ESP (fallback для standalone boot), затем RAM.
 /// Логгирует выбранный источник.
 pub fn init(fdt: &crate::fdt::BootInfo) {
-    // 1. Пробуем загрузить с UFS ESP
-    if try_load_from_ufs() {
-        crate::kprintln!("initramfs: source = UFS ESP");
-        return;
-    }
-
-    // 2. Fallback: DTB /chosen/linux,initrd-start/end
-    crate::kprintln!("initramfs: UFS ESP failed, falling back to DTB /chosen");
+    // 1. Сначала DTB /chosen — загрузчик знает правильный slot и кладёт нужный initramfs
     let (start, end) = match (fdt.initrd_start, fdt.initrd_end) {
         (Some(s), Some(e)) if e > s => (s, e),
         _ => {
-            crate::kprintln!("initramfs: no initrd in DTB /chosen");
-            crate::kprintln!("initramfs: source = NONE (no initramfs loaded)");
+            crate::kprintln!("initramfs: no initrd in DTB /chosen, trying UFS ESP");
+            // 2. Fallback: UFS ESP partition
+            if try_load_from_ufs() {
+                crate::kprintln!("initramfs: source = UFS ESP");
+                return;
+            }
+            crate::kprintln!("initramfs: UFS ESP failed, source = NONE (no initramfs loaded)");
             return;
         }
     };

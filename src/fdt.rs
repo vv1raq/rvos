@@ -57,6 +57,8 @@ pub struct BootInfo {
     /// Initramfs: физический адрес начала и конца (из /chosen/linux,initrd-start/end).
     pub initrd_start: Option<usize>,
     pub initrd_end: Option<usize>,
+    /// Kernel command line (из /chosen/bootargs).
+    pub bootargs: Option<&'static str>,
     /// GENI SE UART-консоль SM6375 (compatible "qcom,msm-geni-console", status ok).
     pub geni_uart: Option<usize>,
     /// APSS watchdog (compatible "qcom,msm-watchdog") — база для отключения.
@@ -291,6 +293,7 @@ pub fn parse(dtb: usize) -> Option<BootInfo> {
         virtio_mmio_n: 0,
         initrd_start: None,
         initrd_end: None,
+        bootargs: None,
         geni_uart: None,
         wdt: None,
         pinctrl: None,
@@ -400,6 +403,13 @@ pub fn parse(dtb: usize) -> Option<BootInfo> {
                         info.initrd_end = Some(read_u64_prop(data) as usize);
                         kprintln!("fdt: initrd-end = {:#x}", info.initrd_end.unwrap());
                     }
+                    b"bootargs" if node.is_chosen && len > 0 => {
+                        // kernel command line (string) - points into DTB blob
+                        let s = core::str::from_utf8(data).unwrap_or("");
+                        // Store as static str (points into DTB which lives forever)
+                        info.bootargs = Some(s);
+                        kprintln!("fdt: bootargs = {}", info.bootargs.unwrap());
+                    }
                     _ => {}
                 }
             }
@@ -409,6 +419,23 @@ pub fn parse(dtb: usize) -> Option<BootInfo> {
         }
     }
     Some(info)
+}
+
+/// Извлекает суффикс слота (A/B) из kernel command line (androidboot.slot_suffix=_a/_b).
+/// Возвращает '_a', '_b' или пустую строку, если не найдено.
+pub fn get_slot_suffix(info: &BootInfo) -> &'static str {
+    if let Some(bootargs) = info.bootargs {
+        // Ищем "androidboot.slot_suffix=_X" где X = a или b
+        for part in bootargs.split_whitespace() {
+            if let Some(suffix) = part.strip_prefix("androidboot.slot_suffix=") {
+                if suffix == "_a" || suffix == "_b" {
+                    // suffix is a &str slice of bootargs, which lives in DTB
+                    return suffix;
+                }
+            }
+        }
+    }
+    ""
 }
 
 /// Полный парсинг DT для platform device model.

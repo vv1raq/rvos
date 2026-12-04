@@ -154,6 +154,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
 
     smp::init_boot_cpu();
     let info = fdt::parse(dtb);
+    // CHECKPOINT: If we reach here, ramoops::init() and fdt::parse(dtb) succeeded on real SM6375 DTB.
+    // Reboot via PSCI to confirm this point is reached before PMM/MMU init.
+    psci_reset();
 
     // TEMPORARILY DISABLED: Отключаем APSS watchdog — доступ к регистрам APSS WDT
     // из EL1 на SM6375 блокируется гипервизором (Gunyah/QHEE), вызывает Bus Hang.
@@ -298,9 +301,6 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         mmu::enable_kernel_mmu(&info.ram[..info.ram_n], &info.no_map[..info.no_map_n], &mmio[..np])
     };
     kprintln!("MMU  on, TTBR0={:#x}", root);
-    // CHECKPOINT: If we reach here, fdt::parse, pmm::init, mmu::enable_kernel_mmu all succeeded.
-    // Reboot via PSCI to confirm this point is reached.
-    psci_reset();
     // Map splash framebuffer as Device memory now that MMU is active
     // crate::drivers::mdss_fb::map_splash_fb_device();
     pmm_selftest();

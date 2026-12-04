@@ -98,6 +98,25 @@ impl PlatformDevice {
         None
     }
 
+    /// Returns all memory resources as a slice (uses static array to avoid alloc)
+    pub fn get_all_resources_mem(&self) -> &[(usize, usize)] {
+        // Use a static mut array (safe since we only call this during single-threaded probe)
+        static mut BUF: [(usize, usize); 8] = [(0, 0); 8];
+        static mut COUNT: usize = 0;
+        unsafe {
+            COUNT = 0;
+            for r in &self.resources[..self.resources_n] {
+                if let Resource::Mem { base, size } = r {
+                    if COUNT < 8 {
+                        BUF[COUNT] = (*base, *size);
+                        COUNT += 1;
+                    }
+                }
+            }
+            &BUF[..COUNT]
+        }
+    }
+
     pub fn get_resource_irq(&self, index: usize) -> Option<IrqSpec> {
         let mut found = 0;
         for r in &self.resources[..self.resources_n] {

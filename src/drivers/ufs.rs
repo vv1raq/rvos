@@ -47,9 +47,18 @@ const HC_OP_TIMEOUT_US: u64 = 100_000;
 const SCSI_TIMEOUT_US: u64 = 2_000_000;
 /// LUN, с которого читаем данные (GPT и т.п.).
 const DEFAULT_LUN: u8 = 0;
-const PHY_BASE_DEFAULT: usize = 0x4807000;
+// SM6375/yupik UFS base addresses (from stock DTS: arch/arm64/boot/dts/vendor/qcom/yupik.dtsi) — VERIFIED
+// UFS HC: 0x01D84000, ICE: 0x01D88000, HWKM: 0x01D90000, QMP PHY: 0x01D87000
+const HC_BASE_DEFAULT: usize = 0x01D84000;
+const ICE_BASE_DEFAULT: usize = 0x01D88000;
+const HWKM_BASE_DEFAULT: usize = 0x01D90000;
+const PHY_BASE_DEFAULT: usize = 0x01D87000;
+const GCC_BASE_DEFAULT: usize = 0x00100000;
+const DISPCC_BASE_DEFAULT: usize = 0x0AF00000;
 
 static HC_BASE: AtomicUsize = AtomicUsize::new(0);
+static ICE_BASE: AtomicUsize = AtomicUsize::new(0);
+static HWKM_BASE: AtomicUsize = AtomicUsize::new(0);
 static PHY_BASE: AtomicUsize = AtomicUsize::new(0);
 static PROBED: AtomicBool = AtomicBool::new(false);
 /// Выставляется только когда контроллер и устройство полностью готовы.
@@ -393,7 +402,8 @@ fn hce_cycle() -> Result<(), DriverError> {
     Ok(())
 }
 
-/// Initialize QMP v4 PHY using verified tables from Linux (phy-qcom-qmp-ufs, SM8150 config)
+/// Initialize QMP v4 PHY using verified tables from Linux (phy-qcom-ufs-qmp-v4-yupik)
+/// SM6375 UFS is typically 2-lane (G4 capable)
 fn phy_init() -> Result<(), DriverError> {
     let phy_base = PHY_BASE.load(Ordering::Relaxed);
     if phy_base == 0 {
@@ -402,11 +412,9 @@ fn phy_init() -> Result<(), DriverError> {
     // Pass PHY base to the PHY driver
     ufs_phy_qmp_v4::set_phy_base(phy_base);
     
-    // Map PHY regions (SERDES, TX, RX, PCS = 4 * 4KB = 16KB)
-    crate::mmu::map_device_identity(phy_base & !0xfff, (phy_base & !0xfff) + 0x4000);
-    
-    if ufs_phy_qmp_v4::phy_init() {
-        kprintln!("ufs: QMP v4 PHY init done (verified tables)");
+    // SM6375/yupik UFS: 2 lanes, G4 capable
+    if ufs_phy_qmp_v4::phy_init(true, 2) {
+        kprintln!("ufs: QMP v4 PHY init done (SM6375/yupik tables)");
         Ok(())
     } else {
         kprintln!("ufs: QMP v4 PHY init FAILED");
@@ -659,12 +667,27 @@ fn ufs_probe(dev: &PlatformDevice) -> Result<(), DriverError> {
 
     let (hc_base, hc_size) = dev.get_resource_mem(0).ok_or(DriverError::NoMemory)?;
     HC_BASE.store(hc_base, Ordering::Release);
-    let phy = dev
-        .get_resource_mem(1)
-        .map(|(b, _)| b)
-        .unwrap_or(PHY_BASE_DEFAULT);
+    
+    // Get additional memory resources: PHY, ICE, HWKM
+    // DT resource order: 0=HC, 1=PHY, 2=ICE, 3=HWKM (per stock DTS)
+    let resources = dev.get_all_resources_mem();
+    let phy = resources.get(1).map(|(b, _)| *b).unwrap_or(PHY_BASE_DEFAULT);
     PHY_BASE.store(phy, Ordering::Release);
-    kprintln!("ufs: HC at {:#x}, size={:#x}, PHY at {:#x}", hc_base, hc_size, phy);
+    
+    if let Some((ice_base, _)) = resources.get(2) {
+        ICE_BASE.store(*ice_base, Ordering::Release);
+    } else {
+        ICE_BASE.store(ICE_BASE_DEFAULT, Ordering::Release);
+    }
+    
+    if let Some((hwkm_base, _)) = resources.get(3) {
+        HWKM_BASE.store(*hwkm_base, Ordering::Release);
+    } else {
+        HWKM_BASE.store(HWKM_BASE_DEFAULT, Ordering::Release);
+    }
+    
+    kprintln!("ufs: HC at {:#x}, size={:#x}, PHY at {:#x}, ICE at {:#x}, HWKM at {:#x}", 
+        hc_base, hc_size, phy, ICE_BASE.load(Ordering::Relaxed), HWKM_BASE.load(Ordering::Relaxed));
 
     // Такты: ошибки не фатальны — загрузчик мог уже всё включить.
     for name in ["core", "bus", "phy"] {

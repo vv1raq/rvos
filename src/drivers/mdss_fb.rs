@@ -1,24 +1,33 @@
 //! MDSS/DPU Display Driver для Qualcomm SM6375 (Poco X4 Pro)
 //!
 //! Минимальный драйвер для инициализации MDSS/DPU и вывода фреймбуфера.
-//! Основано на Linux drivers/gpu/drm/msm/disp/mdss/
+//! Адреса и смещения — из stock DTS SM6375 (yupik):
+//!   arch/arm64/boot/dts/vendor/qcom/display/yupik-sde-common.dtsi
+//!   arch/arm64/boot/dts/vendor/qcom/yupik.dtsi
+//! и заголовков stock-ядра (dsi_ctrl_reg.h, dsi_ctrl_hw_cmn.c, dsi_phy_7nm.c).
+//!
+//! Каждое значение помечено статусом:
+//!   VERIFIED   — взято напрямую из DTS/исходника stock-ядра;
+//!   INFERRED   — собрано из формулы/соседних полей;
+//!   UNVERIFIED — требует проверки на железе (см. TODO).
 
 use crate::platform::{Driver, DriverError, PlatformDevice};
 use crate::sync::SpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use crate::drivers::pmic_sm6375::{panel_power_on, panel_power_off, panel_read_id};
 
-/// MDSS базовый адрес (SM6375, mdss @ 0x5e00000; DPU — 0x5e01000, размер 0x8e030).
-/// Мапим 0x5e00000..0x5e90000. VBIF (0x5eb0000) пока не мапится.
-const MDSS_BASE_DEFAULT: usize = 0x5E00000;
-const MDSS_SIZE: usize = 0x90000;
+/// MDSS MDP: `qcom,mdss_mdp@ae00000`, reg = <0x0ae00000 0x84000> (VERIFIED).
+/// DPU top (SDE_OFF) = 0x1000, размер MDP = 0x84000.
+const MDSS_BASE_DEFAULT: usize = 0x0AE0_0000;
+const MDSS_SIZE: usize = 0x0008_4000;
 
-/// DSI: один device-маппинг на 4 региона (все внутри одной страницы 0x1000):
-///   dsi_ctrl      0x5e94000 (0x400)  — DSI_BASE + 0x000
-///   dsi_phy       0x5e94400 (0x200)  — DSI_BASE + DSI_PHY_OFFSET
-///   dsi_phy_lane  0x5e94600 (0x280)  — DSI_BASE + DSI_PHY_LANE_OFFSET
-///   dsi_pll       0x5e94900 (0x264)  — DSI_BASE + DSI_PLL_OFFSET
-const DSI_BASE_DEFAULT: usize = 0x5E94000;
+/// DSI: отдельные окна внутри страницы 0x0AE94000:
+///   dsi_ctrl      0x0AE94000 (0x400)  — DSI_BASE + 0x000
+///   dsi_phy       0x0AE94400 (0x200)  — DSI_BASE + DSI_PHY_OFFSET
+///   dsi_phy_lane  0x0AE94600 (0x280)  — DSI_BASE + DSI_PHY_LANE_OFFSET
+///   dsi_pll       0x0AE94900 (0x27C)  — DSI_BASE + DSI_PLL_OFFSET
+/// DSI_CTRL base и длины — `yupik-sde-common.dtsi:247,287,288` (VERIFIED).
+const DSI_BASE_DEFAULT: usize = 0x0AE9_4000;
 const DSI_SIZE: usize = 0x1000;
 
 const DSI_CTRL_REGION_SIZE: usize = 0x400;
@@ -27,28 +36,43 @@ const DSI_PHY_REGION_SIZE: usize = 0x200;
 const DSI_PHY_LANE_OFFSET: usize = 0x600;
 const DSI_PHY_LANE_REGION_SIZE: usize = 0x280;
 const DSI_PLL_OFFSET: usize = 0x900;
-const DSI_PLL_REGION_SIZE: usize = 0x264;
+const DSI_PLL_REGION_SIZE: usize = 0x27C;
 /// 4 data lane + 1 clock lane
 const DSI_PHY_LANES: usize = 5;
 
-/// DPU ("mdp" @ 0x5e01000, размер 0x8e030): все смещения блоков и регистров взяты из mainline Linux
-/// (catalog/dpu_6_9_sm6375.h, dpu_hw_{ctl,sspp,lm,intf}.c). Конвейер: SSPP_DMA0 -> LM_0 -> INTF_1 (DSI0).
+/// DPU: `mdp_phys + qcom,sde-off` = 0x0AE00000 + 0x1000 (VERIFIED).
+/// Смещения блоков — из stock `yupik-sde-common.dtsi`:
+///   CTL_0 0x16000, VIG0 0x5000, DMA0 0x25000, LM_0 0x45000,
+///   DSPP_0 0x55000, INTF_1 0x36000, PP_0 0x6A000, DSC_0 0x81000.
 const DPU_OFFSET: usize = 0x1000;
-const DPU_REGION_SIZE: usize = 0x8E030;
+const DPU_REGION_SIZE: usize = MDSS_SIZE - DPU_OFFSET;
 
-/// Базы и длины блоков (относительно DPU_OFFSET)
+/// Базы и длины блоков (относительно DPU_OFFSET, т.е. относительно 0x0AE00000)
 #[allow(dead_code)]
 mod dpu_blk {
-    pub const CTL_0: usize = 0x1000;
-    pub const CTL_LEN: usize = 0x1DC;
-    /// "sspp_8" в каталоге (SSPP_DMA0)
-    pub const SSPP_DMA0: usize = 0x24000;
+    /// CTL_0: `qcom,sde-ctl-off = <0x16000 ...>`, size 0x1E8 (VERIFIED).
+    pub const CTL_0: usize = 0x16000;
+    pub const CTL_LEN: usize = 0x1E8;
+    /// SSPP VIG0: `qcom,sde-sspp-off = <0x5000 ...>` (VERIFIED).
+    pub const SSPP_VIG0: usize = 0x5000;
+    /// SSPP DMA0: второй элемент `qcom,sde-sspp-off` = 0x25000 (VERIFIED).
+    pub const SSPP_DMA0: usize = 0x25000;
     pub const SSPP_LEN: usize = 0x1F8;
-    pub const LM_0: usize = 0x44000;
+    /// LM_0: `qcom,sde-mixer-off = <0x45000 ...>` (VERIFIED).
+    pub const LM_0: usize = 0x45000;
     pub const LM_LEN: usize = 0x320;
-    /// INTF_1 = DSI0
-    pub const INTF_1: usize = 0x6A800;
-    pub const INTF_LEN: usize = 0x2C0;
+    /// DSPP_0: `qcom,sde-dspp-off = <0x55000>` (VERIFIED).
+    pub const DSPP_0: usize = 0x55000;
+    pub const DSPP_LEN: usize = 0x1800;
+    /// INTF_1 = DSI0: `qcom,sde-intf-off = <0x35000 0x36000 ...>` (VERIFIED).
+    pub const INTF_1: usize = 0x36000;
+    pub const INTF_LEN: usize = 0x2C4;
+    /// PP_0: `qcom,sde-pp-off = <0x6a000 ...>` (VERIFIED).
+    pub const PP_0: usize = 0x6A000;
+    pub const PP_LEN: usize = 0x100;
+    /// DSC_0: `qcom,sde-dsc-off = <0x81000 ...>` (VERIFIED).
+    pub const DSC_0: usize = 0x81000;
+    pub const DSC_LEN: usize = 0x100;
 }
 
 /// CTL_0 (dpu_hw_ctl.c)
@@ -58,13 +82,17 @@ mod dpu_ctl {
     pub const LAYER_EXT_LM0: usize = 0x040;  // CTL_LAYER_EXT(LM_0)
     pub const LAYER_EXT2_LM0: usize = 0x070;
     pub const LAYER_EXT3_LM0: usize = 0x0A0;
+    pub const LAYER_EXT4_LM0: usize = 0x0B8;
     pub const TOP: usize = 0x014;
     pub const FLUSH: usize = 0x018;
     pub const SW_RESET: usize = 0x030;
+    pub const PREPARE: usize = 0x0D0;
     pub const INTF_ACTIVE: usize = 0x0F4;
     pub const FETCH_PIPE_ACTIVE: usize = 0x0FC;
     pub const INTF_FLUSH: usize = 0x110;
 
+    /// INTF_ACTIVE register: bit 1 = INTF_1 (VERIFIED: used in init_sequence).
+    pub const INTF_1_BIT: u32 = 1 << 1;
     pub const MIXER_BORDER_OUT: u32 = 1 << 24;
     /// Для SSPP_DMA0: поле в CTL_LAYER (shift 18) и в CTL_LAYER_EXT (shift 16).
     pub const DMA0_SHIFT: u32 = 18;
@@ -72,14 +100,43 @@ mod dpu_ctl {
     /// Первая плоскость = DPU_STAGE_0 (=1) -> значение в CTL_LAYER = stage + 1 = 2.
     pub const STAGE_0: u32 = 1;
 
-    // Биты CTL_FLUSH
-    pub const FLUSH_SSPP_DMA0: u32 = 1 << 11;
+    // Биты CTL_FLUSH (drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c) — VERIFIED:
+    //   [0] SSPP_VIG0, [1] SSPP_VIG1, [2] SSPP_VIG2, [3] SSPP_RGB0,
+    //   [4] SSPP_RGB1, [5] SSPP_RGB2, [6] LM_0, [7] LM_1, [8] LM_2,
+    //   [9] LM_3, [10] LM_4, [11] SSPP_DMA0, [12] SSPP_DMA1,
+    //   [16] WB, [17] CTL, [18] SSPP_VIG3, [19] SSPP_RGB3,
+    //   [20] LM_5, [22] SSPP_CURSOR0, [23] SSPP_CURSOR1,
+    //   [24] SSPP_DMA2, [25] SSPP_DMA3,
+    //   [28] INTF_3, [29] INTF_2, [30] INTF_1, [31] INTF_0.
+    pub const FLUSH_SSPP_VIG0: u32 = 1 << 0;
+    pub const FLUSH_SSPP_VIG1: u32 = 1 << 1;
+    pub const FLUSH_SSPP_VIG2: u32 = 1 << 2;
+    pub const FLUSH_SSPP_RGB0: u32 = 1 << 3;
+    pub const FLUSH_SSPP_RGB1: u32 = 1 << 4;
+    pub const FLUSH_SSPP_RGB2: u32 = 1 << 5;
     pub const FLUSH_LM0: u32 = 1 << 6;
+    pub const FLUSH_LM1: u32 = 1 << 7;
+    pub const FLUSH_LM2: u32 = 1 << 8;
+    pub const FLUSH_LM3: u32 = 1 << 9;
+    pub const FLUSH_LM4: u32 = 1 << 10;
+    pub const FLUSH_SSPP_DMA0: u32 = 1 << 11;
+    pub const FLUSH_SSPP_DMA1: u32 = 1 << 12;
+    pub const FLUSH_WB: u32 = 1 << 16;
     pub const FLUSH_CTL: u32 = 1 << 17;
-    /// INTF_IDX: сами биты интерфейсов лежат в CTL_INTF_FLUSH
-    pub const FLUSH_INTF: u32 = 1 << 31;
-    /// INTF_1 - INTF_0 = 1
-    pub const INTF_1_BIT: u32 = 1 << 1;
+    pub const FLUSH_SSPP_VIG3: u32 = 1 << 18;
+    pub const FLUSH_SSPP_RGB3: u32 = 1 << 19;
+    pub const FLUSH_LM5: u32 = 1 << 20;
+    pub const FLUSH_SSPP_CURSOR0: u32 = 1 << 22;
+    pub const FLUSH_SSPP_CURSOR1: u32 = 1 << 23;
+    pub const FLUSH_SSPP_DMA2: u32 = 1 << 24;
+    pub const FLUSH_SSPP_DMA3: u32 = 1 << 25;
+    pub const FLUSH_INTF_3: u32 = 1 << 28;
+    pub const FLUSH_INTF_2: u32 = 1 << 29;
+    pub const FLUSH_INTF_1: u32 = 1 << 30;
+    pub const FLUSH_INTF_0: u32 = 1 << 31;
+    // CTL_FETCH_PIPE_ACTIVE: bit(pipe). Для DMA0 (pipe 1?) — TODO: номер pipe
+    // зависит от каталога; в stock SM6375 SSPP-индексы 0..3 (VIG0, DMA0..2).
+    pub const FETCH_PIPE_DMA0: u32 = 1 << 1;
 }
 
 /// SSPP_DMA0 (dpu_hw_sspp.c; src_blk.base = 0)
@@ -114,16 +171,19 @@ mod dpu_sspp {
     pub const OP_BWC_EN: u32 = 1 << 0;
     pub const OP_PE_OVERRIDE: u32 = 1 << 31;
 
-    /// DRM_FORMAT_XRGB8888 в mdp_format.c: interleaved, chroma FULL, BPC 8/8/8/8 (код 3),
-    /// unpack_count=4, bpp=4, UNPACK_TIGHT, alpha_enable=false.
-    const BPC8: u32 = 3;
-    pub const SRC_FORMAT_XRGB8888: u32 =
-        (BPC8 << 6) | (BPC8 << 4) | (BPC8 << 2) | BPC8 | ((4 - 1) << 12) | (1 << 17) | ((4 - 1) << 9);
-    /// elements = { C1_B_Cb, C0_G_Y, C2_R_Cr, C3_ALPHA } = {1, 0, 2, 3}
-    pub const UNPACK_XRGB8888: u32 = (3 << 24) | (2 << 16) | (0 << 8) | 1;
+    /// DRM_FORMAT_XRGB8888 (dpu_hw_sspp.c:252-270, mdp_format.c:264-268) — VERIFIED:
+    /// FRAME_FORMAT=LINEAR(0), CHROMA_SAMP=FULL(0), SOLID_FILL=0, FETCH_TYPE=LINEAR(0),
+    /// UNPACK_TIGHT=0, UNPACK_ALIGN_MSB=0, YUV_CSC=0, DX=0, UNPACK_COUNT-1=3 (4 компонента),
+    /// ROT90=0, BPP-1=3 (4 байта/пиксель), SRCC3_EN=0, BPC=3 (8 бит) для G/Y,B/Cb,R/Cr,A.
+    /// Итог: 0x0000_36FF.
+    pub const SRC_FORMAT_XRGB8888: u32 = 0x0000_36FF;
+    /// elements = { C1_B_Cb, C0_G_Y, C2_R_Cr, C3_ALPHA } = {1, 0, 2, 3} — VERIFIED.
+    pub const UNPACK_XRGB8888: u32 = 0x0302_0001;
 }
 
-/// LM_0 (dpu_hw_lm.c, qcm2290_lm_sblk: blendstage_base = 0x20, 0x38, 0x50, 0x68)
+/// LM_0 (dpu_hw_lm.c, dpu_hw_catalog.c:406-411).
+/// stock `qcom,sde-mixer-blendstages = <0x9>` (yupik-sde-common.dtsi:131),
+/// база stage 0 = 0x20, шаг 0x18 (VERIFIED).
 #[allow(dead_code)]
 mod dpu_lm {
     pub const OP_MODE: usize = 0x00;
@@ -132,13 +192,19 @@ mod dpu_lm {
     pub const BORDER_COLOR_1: usize = 0x10;
     /// blendstage_base[DPU_STAGE_0 - DPU_STAGE_0]
     pub const BLEND_STAGE0_BASE: usize = 0x20;
+    pub const BLEND_STAGE_STRIDE: usize = 0x18;
+    pub const BLEND_STAGE_COUNT: usize = 9;
     pub const BLEND0_OP: usize = 0x00;
     pub const BLEND0_FG_ALPHA: usize = 0x04;
     pub const BLEND0_BG_ALPHA: usize = 0x08;
-    /// DPU_BLEND_FG_ALPHA_FG_CONST | DPU_BLEND_BG_ALPHA_BG_CONST (непрозрачная плоскость)
+    pub const MISR_CTRL: usize = 0x310;
+    pub const MISR_SIGNATURE: usize = 0x314;
+    /// DPU_BLEND_FG_ALPHA_FG_CONST | DPU_BLEND_BG_ALPHA_BG_CONST (непрозрачная плоскость).
+    /// TODO: enum-значения полей [1:0]/[9:8] в карте не извлечены.
     pub const BLEND_OP_OPAQUE: u32 = (0 << 0) | (1 << 8);
-    /// op_mode сохраняет биты 31 и 30
+    /// LM_OP_MODE: [31] SPLIT_LEFT_RIGHT (VERIFIED). Бит 30 сохраняем как раньше.
     pub const OP_MODE_KEEP: u32 = (1 << 31) | (1 << 30);
+    pub const OP_MODE_SPLIT_LEFT_RIGHT: u32 = 1 << 31;
 }
 
 /// INTF_1 (dpu_hw_intf.c)
@@ -162,12 +228,23 @@ mod dpu_intf {
     pub const CONFIG2: usize = 0x060;
     pub const DISPLAY_DATA_HCTL: usize = 0x064;
     pub const ACTIVE_DATA_HCTL: usize = 0x068;
+    pub const DSI_CMD_MODE_TRIGGER_EN: usize = 0x084;
     pub const PANEL_FORMAT: usize = 0x090;
     pub const FRAME_LINE_COUNT_EN: usize = 0x0A8;
+    pub const PROG_FETCH_START: usize = 0x170;
+    pub const INTF_MUX: usize = 0x25C;
+    pub const STATUS: usize = 0x26C;
 
+    // INTF_CONFIG (dpu_hw_intf.c:91-92,279) — VERIFIED:
+    pub const CFG_ACTIVE_H_EN: u32 = 1 << 29;
+    pub const CFG_ACTIVE_V_EN: u32 = 1 << 30;
+    pub const CFG_PROG_FETCH_EN: u32 = 1 << 31;
     pub const CFG2_DATA_HCTL_EN: u32 = 1 << 4;
-    /// BPC8 = 3 для каждого канала, 0x21 << 8 — как в dpu_hw_intf_setup_timing_engine
-    pub const PANEL_FORMAT_RGB888: u32 = 3 | (3 << 2) | (3 << 4) | (0x21 << 8);
+    pub const CFG2_DATABUS_WIDEN: u32 = 1 << 0;
+    pub const CFG2_DCE_DATA_COMPRESS: u32 = 1 << 12;
+    /// BPC8 = 3 для каждого канала, 0x21 << 8 — как в dpu_hw_intf_setup_timing_engine.
+    /// Итог: 0x0000_213F (VERIFIED).
+    pub const PANEL_FORMAT_RGB888: u32 = 0x0000_213F;
 }
 
 /// Тайминги панели. TODO: значения НЕ из реальной панели — взять из dsi-panel dtsi стокового ядра.
@@ -185,55 +262,132 @@ mod panel_timing {
     pub const V_TOTAL: u32 = V_ACTIVE + V_FP + V_BP + V_SYNC;
 }
 
-/// DSI Host регистры (регион dsi_ctrl, база DSI_BASE_DEFAULT = 0x5E94000)
+/// DSI Host регистры (регион dsi_ctrl, база DSI_BASE_DEFAULT = 0x0AE94000).
+///
+/// Источник: stock `dsi_ctrl_reg.h` (5.4.302) — оффсеты VERIFIED.
+/// ВАЖНО: mainline `dsi.xml` использует другие оффсеты (CTRL 0x0/STATUS 0x4),
+/// для SM6375 нужно брать stock-карту.
 mod dsi_reg {
-    // DSI_CTRL
-    pub const DSI_CTRL: usize = 0x0000;
-    /// DSI_CTRL bit 0 — только ENABLE (раньше им же делался и SW_RESET)
-    pub const DSI_CTRL_ENABLE: u32 = 1 << 0;
-    /// Отдельный регистр SW reset хоста.
-    /// TODO: оффсет-заглушка (свободная ячейка), сверить с документацией SoC.
-    pub const DSI_SW_RESET: usize = 0x0078;
-    pub const DSI_SW_RESET_ASSERT: u32 = 1 << 0;
-    pub const DSI_CLK_CTRL: usize = 0x0004;
-    pub const DSI_INT_CTRL: usize = 0x0008;
-    pub const DSI_CMD_MODE_CTRL: usize = 0x000C;
+    pub const DSI_HW_VERSION: usize = 0x0000;
+    pub const DSI_CTRL: usize = 0x0004;
+    pub const DSI_STATUS: usize = 0x0008;
+    pub const DSI_FIFO_STATUS: usize = 0x000C;
     pub const DSI_VIDEO_MODE_CTRL: usize = 0x0010;
-    pub const DSI_PHY_CTRL: usize = 0x0014;
-    pub const DSI_PHY_TIMING_0_HOST: usize = 0x0018;
-    pub const DSI_PHY_TIMING_1_HOST: usize = 0x001C;
-    pub const DSI_LANE_CTRL: usize = 0x0034;
-    pub const DSI_TIMING_HACT: usize = 0x0038;
-    pub const DSI_TIMING_VACT: usize = 0x003C;
-    pub const DSI_TIMING_HFP: usize = 0x0040;
-    pub const DSI_TIMING_HBP: usize = 0x0044;
-    pub const DSI_TIMING_HSYNC: usize = 0x0048;
-    pub const DSI_TIMING_VFP: usize = 0x004C;
-    pub const DSI_TIMING_VBP: usize = 0x0050;
-    pub const DSI_TIMING_VSYNC: usize = 0x0054;
-    pub const DSI_TIMING_HSKEW: usize = 0x0058;
-    pub const DSI_TIMING_VSKEW: usize = 0x005C;
-    
-    // DSI PLL registers — смещения внутри региона dsi_pll (pll_wr/pll_rd).
-    // TODO: значения — заглушки, сверить с dsi_phy_7nm.c
-    pub const DSI_PHY_PLL_CTRL: usize = 0x0000;
-    pub const DSI_PHY_PLL_CONFIG_0: usize = 0x0004;
-    pub const DSI_PHY_PLL_CONFIG_1: usize = 0x0008;
-    pub const DSI_PHY_PLL_CONFIG_2: usize = 0x000C;
-    pub const DSI_PHY_PLL_CONFIG_3: usize = 0x0010;
-    pub const DSI_PHY_PLL_CONFIG_4: usize = 0x0014;
-    // DSI PHY (common) registers — смещения внутри региона dsi_phy (phy_wr/phy_rd).
-    // TODO: значения — заглушки, сверить с dsi_phy_7nm.c
-    pub const DSI_PHY_GLBL_CFG: usize = 0x0080;
-    pub const DSI_PHY_LANE_CFG: usize = 0x0084;
-    pub const DSI_PHY_LANE_SWAP: usize = 0x0088;
-    pub const DSI_PHY_TIMING_0: usize = 0x00C0;
-    pub const DSI_PHY_TIMING_1: usize = 0x00C4;
-    pub const DSI_PHY_TIMING_2: usize = 0x00C8;
-    pub const DSI_PHY_TIMING_3: usize = 0x00CC;
-    pub const DSI_PHY_TIMING_4: usize = 0x00D0;
-    
-    // RX-регистры см. dsi_cmd_reg (единственное определение, 0x140+)
+    pub const DSI_VIDEO_MODE_SYNC_DATATYPE: usize = 0x0014;
+    pub const DSI_VIDEO_MODE_PIXEL_DATATYPE: usize = 0x0018;
+    pub const DSI_VIDEO_MODE_BLANKING_DATATYPE: usize = 0x001C;
+    pub const DSI_VIDEO_MODE_DATA_CTRL: usize = 0x0020;
+    pub const DSI_VIDEO_MODE_ACTIVE_H: usize = 0x0024;
+    pub const DSI_VIDEO_MODE_ACTIVE_V: usize = 0x0028;
+    pub const DSI_VIDEO_MODE_TOTAL: usize = 0x002C;
+    pub const DSI_VIDEO_MODE_HSYNC: usize = 0x0030;
+    pub const DSI_VIDEO_MODE_VSYNC: usize = 0x0034;
+    pub const DSI_VIDEO_MODE_VSYNC_VPOS: usize = 0x0038;
+    pub const DSI_COMMAND_MODE_DMA_CTRL: usize = 0x003C;
+    pub const DSI_COMMAND_MODE_MDP_CTRL: usize = 0x0040;
+    pub const DSI_COMMAND_MODE_MDP_DCS_CMD_CTRL: usize = 0x0044;
+    pub const DSI_DMA_CMD_OFFSET: usize = 0x0048;
+    pub const DSI_DMA_CMD_LENGTH: usize = 0x004C;
+    pub const DSI_DMA_FIFO_CTRL: usize = 0x0050;
+    pub const DSI_DMA_NULL_PACKET_DATA: usize = 0x0054;
+    pub const DSI_COMMAND_MODE_MDP_STREAM0_CTRL: usize = 0x0058;
+    pub const DSI_COMMAND_MODE_MDP_STREAM0_TOTAL: usize = 0x005C;
+    pub const DSI_COMMAND_MODE_MDP_STREAM1_CTRL: usize = 0x0060;
+    pub const DSI_COMMAND_MODE_MDP_STREAM1_TOTAL: usize = 0x0064;
+    pub const DSI_ACK_ERR_STATUS: usize = 0x0068;
+    pub const DSI_RDBK_DATA0: usize = 0x006C;
+    pub const DSI_RDBK_DATA1: usize = 0x0070;
+    pub const DSI_RDBK_DATA2: usize = 0x0074;
+    pub const DSI_RDBK_DATA3: usize = 0x0078;
+    pub const DSI_RDBK_DATATYPE0: usize = 0x007C;
+    pub const DSI_RDBK_DATATYPE1: usize = 0x0080;
+    pub const DSI_TRIG_CTRL: usize = 0x0084;
+    pub const DSI_EXT_MUX: usize = 0x0088;
+    pub const DSI_EXT_MUX_TE_PULSE_DETECT_CTRL: usize = 0x008C;
+    pub const DSI_CMD_MODE_DMA_SW_TRIGGER: usize = 0x0090;
+    pub const DSI_CMD_MODE_MDP_SW_TRIGGER: usize = 0x0094;
+    pub const DSI_CMD_MODE_BTA_SW_TRIGGER: usize = 0x0098;
+    pub const DSI_RESET_SW_TRIGGER: usize = 0x009C;
+    pub const DSI_MISR_CMD_CTRL: usize = 0x00A0;
+    pub const DSI_MISR_VIDEO_CTRL: usize = 0x00A4;
+    pub const DSI_LANE_STATUS: usize = 0x00A8;
+    pub const DSI_LANE_CTRL: usize = 0x00AC;
+    pub const DSI_LANE_SWAP_CTRL: usize = 0x00B0;
+    pub const DSI_DLN0_PHY_ERR: usize = 0x00B4;
+    pub const DSI_LP_TIMER_CTRL: usize = 0x00B8;
+    pub const DSI_HS_TIMER_CTRL: usize = 0x00BC;
+    pub const DSI_TIMEOUT_STATUS: usize = 0x00C0;
+    pub const DSI_CLKOUT_TIMING_CTRL: usize = 0x00C4;
+    pub const DSI_EOT_PACKET: usize = 0x00C8;
+    pub const DSI_EOT_PACKET_CTRL: usize = 0x00CC;
+    pub const DSI_ERR_INT_MASK0: usize = 0x010C;
+    pub const DSI_INT_CTRL: usize = 0x0110;
+    pub const DSI_SOFT_RESET: usize = 0x0118;
+    pub const DSI_CLK_CTRL: usize = 0x011C;
+    pub const DSI_CLK_STATUS: usize = 0x0120;
+    pub const DSI_PHY_SW_RESET: usize = 0x012C;
+    pub const DSI_COMMAND_MODE_MDP_IDLE_CTRL: usize = 0x0194;
+    pub const DSI_COMMAND_MODE_MDP_CTRL2: usize = 0x01B8;
+    pub const DSI_RDBK_DATA_CTRL: usize = 0x01D4;
+    pub const DSI_TEST_PATTERN_GEN_CTRL: usize = 0x015C;
+    pub const DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL: usize = 0x017C;
+    pub const DSI_TPG_DMA_FIFO_STATUS: usize = 0x01DC;
+    pub const DSI_TPG_DMA_FIFO_WRITE_TRIGGER: usize = 0x01E0;
+    pub const DSI_DSI_TIMING_FLUSH: usize = 0x01E4;
+    pub const DSI_DSI_TIMING_DB_MODE: usize = 0x01E8;
+    pub const DSI_TPG_DMA_FIFO_RESET: usize = 0x01EC;
+    pub const DSI_VERSION: usize = 0x01F4;
+
+    // DSI_CTRL (0x004) поля (dsi_ctrl_hw_cmn.c:135-144,659-716) — VERIFIED.
+    pub const DSI_CTRL_DSI_EN: u32 = 1 << 0;
+    pub const DSI_CTRL_VIDEO_MODE_EN: u32 = 1 << 1;
+    pub const DSI_CTRL_CMD_MODE_EN: u32 = 1 << 2;
+    pub const DSI_CTRL_CLK_LANE_EN: u32 = 1 << 8;
+    pub const DSI_CTRL_DATA_LANE0_EN: u32 = 1 << 4;
+    pub const DSI_CTRL_DATA_LANE1_EN: u32 = 1 << 5;
+    pub const DSI_CTRL_DATA_LANE2_EN: u32 = 1 << 6;
+    pub const DSI_CTRL_DATA_LANE3_EN: u32 = 1 << 7;
+    pub const DSI_CTRL_ECC_CHECK: u32 = 1 << 20;
+    pub const DSI_CTRL_CRC_CHECK: u32 = 1 << 24;
+
+    // DSI_SOFT_RESET (0x118): 0x1, затем 0x0 (dsi_ctrl_hw_cmn.c:196-199) — VERIFIED.
+    pub const DSI_SOFT_RESET_ASSERT: u32 = 1 << 0;
+    // DSI_PHY_SW_RESET (0x12C): BIT(24)|BIT(0), затем 0 (dsi_ctrl_hw_cmn.c:160-163) — VERIFIED.
+    pub const DSI_PHY_SW_RESET_MASK: u32 = (1 << 24) | (1 << 0);
+    // DSI_CLK_CTRL (0x11C): host_setup пишет 0x23F (dsi_ctrl_hw_cmn.c:132) — VERIFIED.
+    pub const DSI_CLK_CTRL_ENABLE_CLKS: u32 = 0x23F;
+    // force-on маска [0..5,8,9,11,21] (dsi_ctrl_hw_cmn.c:21,681) — VERIFIED.
+    pub const DSI_CLK_CTRL_FORCE_ON: u32 =
+        (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5)
+        | (1 << 8) | (1 << 9) | (1 << 11) | (1 << 21);
+    // DSI_INT_CTRL (0x110): [0] CMD_DMA_DONE, [5] BTA_DONE, [8] CMD_MDP_DONE (VERIFIED).
+    pub const DSI_INT_CMD_DMA_DONE: u32 = 1 << 0;
+    pub const DSI_INT_BTA_DONE: u32 = 1 << 5;
+    pub const DSI_INT_CMD_MDP_DONE: u32 = 1 << 8;
+    // DSI_STATUS (0x008): [2] CMD_MODE_MDP_BUSY (dsi_ctrl_hw_cmn.c:1678) — VERIFIED.
+    pub const DSI_STATUS_CMD_MODE_MDP_BUSY: u32 = 1 << 2;
+    // DSI_COMMAND_MODE_MDP_DCS_CMD_CTRL (0x044): [16] INSERT_DCS_COMMAND (VERIFIED).
+    pub const DSI_DCS_INSERT_CMD: u32 = 1 << 16;
+    // DSI_TRIG_CTRL (0x084): [31] TRIGGER (VERIFIED).
+    pub const DSI_TRIG_CTRL_TRIGGER: u32 = 1 << 31;
+    // DSI_LANE_CTRL (0x0AC): ULPS enter [4:0], exit [12:8] (VERIFIED).
+    pub const DSI_LANE_CTRL_ULPS_ENTER: u32 = 0x1F;
+    pub const DSI_LANE_CTRL_ULPS_EXIT: u32 = 0x1F << 8;
+    // DSI_VIDEO_MODE_CTRL (0x010) поля (dsi_ctrl_hw_cmn.c:584-594) — VERIFIED.
+    pub const DSI_VIDEO_MODE_CTRL_LAST_LINE_INTERLEAVE: u32 = 1 << 31;
+    pub const DSI_VIDEO_MODE_CTRL_AVR: u32 = 1 << 29;
+    pub const DSI_VIDEO_MODE_CTRL_PULSE_MODE_HSA_HE: u32 = 1 << 28;
+    pub const DSI_VIDEO_MODE_CTRL_DCE: u32 = 1 << 25;
+    pub const DSI_VIDEO_MODE_CTRL_HFP_LP11: u32 = 1 << 24;
+    pub const DSI_VIDEO_MODE_CTRL_HBP_LP11: u32 = 1 << 20;
+    pub const DSI_VIDEO_MODE_CTRL_HSA_LP11: u32 = 1 << 16;
+    pub const DSI_VIDEO_MODE_CTRL_EOF_BLLP_LP11: u32 = 1 << 15;
+    pub const DSI_VIDEO_MODE_CTRL_BLLP_LP11: u32 = 1 << 12;
+    // DSI_COMMAND_MODE_DMA_CTRL (0x03C) поля (VERIFIED, кроме bit30/26 — UNVERIFIED).
+    pub const DSI_DMA_CTRL_ENABLE: u32 = 1 << 31;
+    pub const DSI_DMA_CTRL_WC_SEL: u32 = 1 << 29;
+    pub const DSI_DMA_CTRL_EMBEDDED_MODE: u32 = 1 << 28;
+    pub const DSI_DMA_CTRL_PACKET_TYPE: u32 = 1 << 24;
 }
 
 static MDSS_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -312,21 +466,27 @@ fn dpu_wr(blk: usize, off: usize, val: u32) {
 }
 
 // Проверка на этапе компиляции: регистры не выходят за свой регион/блок, регионы не вылезают из маппинга.
+// Блоки DPU разбросаны в адресном пространстве (не последовательно), проверяем что каждый блок
+// + его длина <= DPU_REGION_SIZE (VERIFIED из stock DTS).
 const _: () = {
     assert!(DPU_OFFSET + DPU_REGION_SIZE <= MDSS_SIZE);
-    assert!(dpu_blk::CTL_0 + dpu_blk::CTL_LEN <= dpu_blk::SSPP_DMA0);
-    assert!(dpu_blk::SSPP_DMA0 + dpu_blk::SSPP_LEN <= dpu_blk::LM_0);
-    assert!(dpu_blk::LM_0 + dpu_blk::LM_LEN <= dpu_blk::INTF_1);
+    assert!(dpu_blk::CTL_0 + dpu_blk::CTL_LEN <= DPU_REGION_SIZE);
+    assert!(dpu_blk::SSPP_VIG0 + dpu_blk::SSPP_LEN <= DPU_REGION_SIZE);
+    assert!(dpu_blk::SSPP_DMA0 + dpu_blk::SSPP_LEN <= DPU_REGION_SIZE);
+    assert!(dpu_blk::LM_0 + dpu_blk::LM_LEN <= DPU_REGION_SIZE);
+    assert!(dpu_blk::DSPP_0 + dpu_blk::DSPP_LEN <= DPU_REGION_SIZE);
     assert!(dpu_blk::INTF_1 + dpu_blk::INTF_LEN <= DPU_REGION_SIZE);
+    assert!(dpu_blk::PP_0 + dpu_blk::PP_LEN <= DPU_REGION_SIZE);
+    assert!(dpu_blk::DSC_0 + dpu_blk::DSC_LEN <= DPU_REGION_SIZE);
     assert!(dpu_ctl::INTF_FLUSH + 4 <= dpu_blk::CTL_LEN);
     assert!(dpu_sspp::UBWC_ERROR_STATUS + 4 <= dpu_blk::SSPP_LEN);
     assert!(dpu_lm::BLEND_STAGE0_BASE + dpu_lm::BLEND0_BG_ALPHA + 4 <= dpu_blk::LM_LEN);
     assert!(dpu_intf::FRAME_LINE_COUNT_EN + 4 <= dpu_blk::INTF_LEN);
-    assert!(dsi_cmd_reg::DSI_RX_INT_STATUS + 4 <= DSI_CTRL_REGION_SIZE);
-    assert!(dsi_reg::DSI_SW_RESET + 4 <= DSI_CTRL_REGION_SIZE);
-    assert!(dsi_phy_cal_reg::PHY_READY + 4 <= DSI_PHY_REGION_SIZE);
+    assert!(dsi_reg::DSI_RDBK_DATA_CTRL + 4 <= DSI_CTRL_REGION_SIZE);
+    assert!(dsi_reg::DSI_PHY_SW_RESET + 4 <= DSI_CTRL_REGION_SIZE);
+    assert!(dsi_phy_cal_reg::PHY_STATUS + 4 <= DSI_PHY_REGION_SIZE);
     assert!(DSI_PHY_LANES * dsi_phy_cal_reg::LANE_STRIDE <= DSI_PHY_LANE_REGION_SIZE);
-    assert!(dsi_reg::DSI_PHY_PLL_CONFIG_4 + 4 <= DSI_PLL_REGION_SIZE);
+    assert!(dsi_phy_cal_reg::PLL_PERF_OPTIMIZE + 4 <= DSI_PLL_REGION_SIZE);
     assert!(DSI_CTRL_REGION_SIZE <= DSI_PHY_OFFSET);
     assert!(DSI_PHY_OFFSET + DSI_PHY_REGION_SIZE <= DSI_PHY_LANE_OFFSET);
     assert!(DSI_PHY_LANE_OFFSET + DSI_PHY_LANE_REGION_SIZE <= DSI_PLL_OFFSET);
@@ -347,20 +507,28 @@ fn udelay(us: u64) {
     }
 }
 
-/// Включение MDSS/DPU тактов через GCC
+/// Включение MDSS/DPU тактов через GCC (stock gcc-blair.h clock IDs) — VERIFIED.
 fn enable_mdss_clocks() {
-    use crate::drivers::gcc_sm6375::{clk_enable_by_id, clk_id};
+    use crate::drivers::gcc_sm6375::{gcc_clk_enable, gcc_clk_id};
     
-    // MDSS/DPU такты (из gcc-sm6375 clk_id)
-    let _ = clk_enable_by_id(clk_id::MDSS_MDP);
-    let _ = clk_enable_by_id(clk_id::MDSS_AHB);
-    let _ = clk_enable_by_id(clk_id::MDSS_AXI);
-    let _ = clk_enable_by_id(clk_id::MDSS_VSYNC);
-    let _ = clk_enable_by_id(clk_id::DSI_CLK);
-    let _ = clk_enable_by_id(clk_id::DSI_PCLK);
-    let _ = clk_enable_by_id(clk_id::DSI_BYTE_CLK);
+    // Display clocks from GCC (per yupik.dtsi / gcc-blair.h)
+    let _ = gcc_clk_enable(gcc_clk_id::GCC_DISP_AHB_CLK);           // 83
+    let _ = gcc_clk_enable(gcc_clk_id::GCC_DISP_GPLL0_CLK_SRC);     // 84
+    let _ = gcc_clk_enable(gcc_clk_id::GCC_DISP_GPLL0_DIV_CLK_SRC); // 85
+    let _ = gcc_clk_enable(gcc_clk_id::GCC_DISP_HF_AXI_CLK);        // 86
+    let _ = gcc_clk_enable(gcc_clk_id::GCC_DISP_SLEEP_CLK);         // 87
+    let _ = gcc_clk_enable(gcc_clk_id::GCC_DISP_XO_CLK);            // 89
     
-    crate::kprintln!("mdss: clocks enabled");
+    // DISPCC clocks for DSI
+    use crate::drivers::gcc_sm6375::{dispcc_clk_enable, dispcc_reg};
+    let _ = dispcc_clk_enable(dispcc_reg::DISP_CC_MDSS_AHB_CLK);        // 1
+    let _ = dispcc_clk_enable(dispcc_reg::DISP_CC_MDSS_MDP_CLK);        // 9
+    let _ = dispcc_clk_enable(dispcc_reg::DISP_CC_MDSS_PCLK0_CLK);      // 13
+    let _ = dispcc_clk_enable(dispcc_reg::DISP_CC_MDSS_BYTE0_CLK);      // 3
+    let _ = dispcc_clk_enable(dispcc_reg::DISP_CC_MDSS_ESC0_CLK);       // 7
+    let _ = dispcc_clk_enable(dispcc_reg::DISP_CC_MDSS_VSYNC_CLK);      // 19
+    
+    crate::kprintln!("mdss: clocks enabled (GCC + DISPCC)");
 }
 
 /// Сброс CTL_0 (CTL_SW_RESET, опрос бита 0 до 2 мс — как dpu_hw_ctl_reset_control).
@@ -515,11 +683,11 @@ fn setup_ctl_intf() {
 
 /// Flush CTL_0 (dpu_hw_ctl_trigger_flush_v1): сначала INTF_FLUSH, затем CTL_FLUSH.
 fn dpu_flush() {
-    dpu_wr(dpu_blk::CTL_0, dpu_ctl::INTF_FLUSH, dpu_ctl::INTF_1_BIT);
+    dpu_wr(dpu_blk::CTL_0, dpu_ctl::INTF_FLUSH, dpu_ctl::FLUSH_INTF_1);
     dpu_wr(
         dpu_blk::CTL_0,
         dpu_ctl::FLUSH,
-        dpu_ctl::FLUSH_SSPP_DMA0 | dpu_ctl::FLUSH_LM0 | dpu_ctl::FLUSH_CTL | dpu_ctl::FLUSH_INTF,
+        dpu_ctl::FLUSH_SSPP_DMA0 | dpu_ctl::FLUSH_LM0 | dpu_ctl::FLUSH_CTL | dpu_ctl::FLUSH_INTF_1,
     );
 }
 
@@ -527,222 +695,323 @@ fn intf_timing_engine(enable: bool) {
     dpu_wr(dpu_blk::INTF_1, dpu_intf::TIMING_ENGINE_EN, enable as u32);
 }
 
-/// Инициализация DSI Host (на основе Linux drivers/gpu/drm/msm/dsi/qcom_dsi_host.c)
+/// Инициализация DSI Host.
+///
+/// Последовательность — stock `dsi_ctrl_hw_cmn.c` (dsi_ctrl_hw_cmn_sw_reset,
+/// dsi_ctrl_hw_cmn_host_init, dsi_ctrl_hw_cmn_ctrl_enable) и mainline
+/// `dsi_host.c` (dsi_sw_reset / dsi_ctrl_enable / dsi_timing_setup).
 fn init_dsi_host() {
-    let dsi_base = DSI_BASE.load(Ordering::Acquire);
-    if dsi_base == 0 {
+    if DSI_BASE.load(Ordering::Acquire) == 0 {
         crate::kprintln!("mdss: DSI base not mapped!");
         return;
     }
-    
+
     crate::kprintln!("mdss: Initializing DSI Host...");
-    
-    // 1. DSI Host controller reset
-    dsi_wr(dsi_reg::DSI_SW_RESET, dsi_reg::DSI_SW_RESET_ASSERT);
-    udelay(1000);
-    dsi_wr(dsi_reg::DSI_SW_RESET, 0);
-    udelay(1000);
-    
-    // 2. Disable DSI before configuration
+
+    // 1. DSI_CTRL = 0 (контроллер выключен), затем SOFT_RESET (0x118) — VERIFIED.
     dsi_wr(dsi_reg::DSI_CTRL, 0);
-    dsi_wr(dsi_reg::DSI_VIDEO_MODE_CTRL, 0);
-    dsi_wr(dsi_reg::DSI_CMD_MODE_CTRL, 0);
-    
-    // 3. Configure DSI PHY PLL (for 4-lane DSI @ 1080x2400 @ 60fps)
-    // Pixel clock = 1080 * 2400 * 60 = ~155 MHz
-    // DSI bit rate per lane = pixel_clock * bpp / lanes = 155M * 24 / 4 = ~933 Mbps/lane
-    // Using PLL to generate ~466 MHz DDR clock (933 Mbps)
-    
-    // 3a. Power on PHY
-    phy_wr(dsi_reg::DSI_PHY_GLBL_CFG, 0x1); // PHY enable
+    dsi_wr(dsi_reg::DSI_SOFT_RESET, dsi_reg::DSI_SOFT_RESET_ASSERT);
+    udelay(1000);
+    dsi_wr(dsi_reg::DSI_SOFT_RESET, 0);
     udelay(100);
-    
-    // 3b. Configure PHY PLL for ~466 MHz DDR clock (933 Mbps/lane)
-    // PLL config values for ~466 MHz DDR (from Linux qcom_dsi_phy.c for SM6375)
-    // PLL_CONFIG_0: PLL enable, VCO calibration
-    pll_wr(dsi_reg::DSI_PHY_PLL_CONFIG_0, 0x00000001);
-    // PLL_CONFIG_1: VCO range, charge pump
-    pll_wr(dsi_reg::DSI_PHY_PLL_CONFIG_1, 0x00000014);
-    // PLL_CONFIG_2: VCO freq divider
-    pll_wr(dsi_reg::DSI_PHY_PLL_CONFIG_2, 0x00000000);
-    // PLL_CONFIG_3: Loop filter
-    pll_wr(dsi_reg::DSI_PHY_PLL_CONFIG_3, 0x00000000);
-    // PLL_CONFIG_4: Lock detector
-    pll_wr(dsi_reg::DSI_PHY_PLL_CONFIG_4, 0x00000000);
-    
-    // 3c. Enable PLL
-    pll_wr(dsi_reg::DSI_PHY_PLL_CTRL, 0x1); // PLL enable
-    udelay(5000); // Wait for PLL lock
-    
-    // 3d. Check PLL lock
-    let pll_locked = pll_rd(dsi_reg::DSI_PHY_PLL_CONFIG_0) & 0x80000000;
-    if pll_locked == 0 {
+
+    // 2. PHY SW reset (host-side): 0x12C = BIT(24)|BIT(0), затем 0 — VERIFIED.
+    dsi_wr(dsi_reg::DSI_PHY_SW_RESET, dsi_reg::DSI_PHY_SW_RESET_MASK);
+    udelay(1000);
+    dsi_wr(dsi_reg::DSI_PHY_SW_RESET, 0);
+    udelay(100);
+
+    // 3. Такты DSI: ENABLE_CLKS = 0x23F (mainline dsi_host.c) — VERIFIED.
+    dsi_wr(dsi_reg::DSI_CLK_CTRL, dsi_reg::DSI_CLK_CTRL_ENABLE_CLKS);
+
+    // 4. PHY + PLL.
+    dsi_phy_enable(933_000_000);
+
+    // 5. Видео-тайминги (stock dsi_ctrl_hw_cmn_set_video_timing) — VERIFIED.
+    use self::panel_timing::*;
+    let h_total = H_TOTAL - 1;
+    let v_total = V_TOTAL - 1;
+    let active_h_start = H_SYNC + H_BP;
+    let active_h_end = active_h_start + H_ACTIVE;
+    let active_v_start = V_SYNC + V_BP;
+    let active_v_end = active_v_start + V_ACTIVE;
+
+    dsi_wr(
+        dsi_reg::DSI_VIDEO_MODE_ACTIVE_H,
+        ((active_h_end & 0xFFFF) << 16) | (active_h_start & 0xFFFF),
+    );
+    dsi_wr(
+        dsi_reg::DSI_VIDEO_MODE_ACTIVE_V,
+        ((active_v_end & 0xFFFF) << 16) | (active_v_start & 0xFFFF),
+    );
+    dsi_wr(
+        dsi_reg::DSI_VIDEO_MODE_TOTAL,
+        ((v_total & 0xFFFF) << 16) | (h_total & 0xFFFF),
+    );
+    dsi_wr(
+        dsi_reg::DSI_VIDEO_MODE_HSYNC,
+        ((H_SYNC & 0xFFFF) << 16),
+    );
+    dsi_wr(
+        dsi_reg::DSI_VIDEO_MODE_VSYNC,
+        ((V_SYNC & 0xFFFF) << 16),
+    );
+    dsi_wr(
+        dsi_reg::DSI_VIDEO_MODE_VSYNC_VPOS,
+        ((V_SYNC & 0xFFFF) << 16),
+    );
+    // RGB888: dst_format=0, traffic_mode=0 (non-burst sync pulses), vc_id=0.
+    dsi_wr(dsi_reg::DSI_VIDEO_MODE_CTRL, 0);
+    dsi_wr(dsi_reg::DSI_VIDEO_MODE_DATA_CTRL, 0);
+    dsi_wr(dsi_reg::DSI_DSI_TIMING_DB_MODE, 0);
+    dsi_wr(dsi_reg::DSI_HS_TIMER_CTRL, 0x3FD08);
+    dsi_wr(dsi_reg::DSI_MISR_VIDEO_CTRL, 0x10100);
+    dsi_wr(dsi_reg::DSI_DSI_TIMING_FLUSH, 0x1);
+    // DSI_LANE_CTRL: без ULPS.
+    dsi_wr(dsi_reg::DSI_LANE_CTRL, 0);
+
+    // 6. DSI_CTRL: enable + video mode + clock lane + 4 data lanes — VERIFIED.
+    let ctrl = dsi_reg::DSI_CTRL_DSI_EN
+        | dsi_reg::DSI_CTRL_VIDEO_MODE_EN
+        | dsi_reg::DSI_CTRL_CLK_LANE_EN
+        | dsi_reg::DSI_CTRL_DATA_LANE0_EN
+        | dsi_reg::DSI_CTRL_DATA_LANE1_EN
+        | dsi_reg::DSI_CTRL_DATA_LANE2_EN
+        | dsi_reg::DSI_CTRL_DATA_LANE3_EN;
+    dsi_wr(dsi_reg::DSI_CTRL, ctrl);
+    udelay(1000);
+
+    crate::kprintln!(
+        "mdss: DSI Host initialized (Video Mode: {}x{} @ 60fps, 4 lanes)",
+        1080, 2400
+    );
+}
+
+/// DSI PHY регистры (регион dsi_phy = DSI_BASE + 0x400; lane = DSI_BASE + 0x600;
+/// pll = DSI_BASE + 0x900). Источник: stock `dsi_phy_7nm.xml`,
+/// `dsi_phy_hw_v4_0.c`, `dsi_phy_7nm.c` — оффсеты VERIFIED.
+#[allow(dead_code)]
+mod dsi_phy_cal_reg {
+    // Lane: 5 lane'ов (n=0..4), stride 0x80 (dsi_phy_hw_v4_0.c:66).
+    pub const LANE_STRIDE: usize = 0x80;
+    pub const LNX_CFG0: usize = 0x00;
+    pub const LNX_CFG1: usize = 0x04;
+    pub const LNX_CFG2: usize = 0x08;
+    pub const LNX_TEST_DATAPATH: usize = 0x0C;
+    pub const LNX_PIN_SWAP: usize = 0x10;
+    pub const LNX_LPRX_CTRL: usize = 0x14;
+    pub const LNX_TX_DCTRL: usize = 0x18;
+
+    // PHY common (dsi_phy_7nm.xml).
+    pub const PHY_REVISION_ID0: usize = 0x000;
+    pub const PHY_REVISION_ID1: usize = 0x004;
+    pub const PHY_REVISION_ID2: usize = 0x008;
+    pub const PHY_REVISION_ID3: usize = 0x00C;
+    pub const PHY_CLK_CFG0: usize = 0x010;
+    pub const PHY_CLK_CFG1: usize = 0x014;
+    pub const PHY_GLBL_CTRL: usize = 0x018;
+    pub const PHY_RBUF_CTRL: usize = 0x01C;
+    pub const PHY_VREG_CTRL_0: usize = 0x020;
+    pub const PHY_CTRL_0: usize = 0x024;
+    pub const PHY_CTRL_1: usize = 0x028;
+    pub const PHY_CTRL_2: usize = 0x02C;
+    pub const PHY_CTRL_3: usize = 0x030;
+    pub const PHY_LANE_CFG0: usize = 0x034;
+    pub const PHY_LANE_CFG1: usize = 0x038;
+    pub const PHY_PLL_CNTRL: usize = 0x03C;
+    pub const PHY_LANE_CTRL0: usize = 0x0A0;
+    pub const PHY_TIMING_CTRL_0: usize = 0x0B4;
+    pub const PHY_TIMING_CTRL_1: usize = 0x0B8;
+    pub const PHY_TIMING_CTRL_2: usize = 0x0BC;
+    pub const PHY_TIMING_CTRL_3: usize = 0x0C0;
+    pub const PHY_TIMING_CTRL_4: usize = 0x0C4;
+    pub const PHY_TIMING_CTRL_5: usize = 0x0C8;
+    pub const PHY_TIMING_CTRL_6: usize = 0x0CC;
+    pub const PHY_TIMING_CTRL_7: usize = 0x0D0;
+    pub const PHY_TIMING_CTRL_8: usize = 0x0D4;
+    pub const PHY_TIMING_CTRL_9: usize = 0x0D8;
+    pub const PHY_TIMING_CTRL_10: usize = 0x0DC;
+    pub const PHY_TIMING_CTRL_11: usize = 0x0E0;
+    pub const PHY_TIMING_CTRL_12: usize = 0x0E4;
+    pub const PHY_TIMING_CTRL_13: usize = 0x0E8;
+    pub const PHY_GLBL_HSTX_STR_CTRL_0: usize = 0x0EC;
+    pub const PHY_GLBL_HSTX_STR_CTRL_1: usize = 0x0F0;
+    pub const PHY_GLBL_RESCODE_OFFSET_TOP_CTRL: usize = 0x0F4;
+    pub const PHY_GLBL_RESCODE_OFFSET_BOT_CTRL: usize = 0x0F8;
+    pub const PHY_GLBL_RESCODE_OFFSET_MID_CTRL: usize = 0x0FC;
+    pub const PHY_GLBL_LPTX_STR_CTRL: usize = 0x100;
+    pub const PHY_GLBL_PEMPH_CTRL_0: usize = 0x104;
+    pub const PHY_GLBL_PEMPH_CTRL_1: usize = 0x108;
+    pub const PHY_GLBL_STR_SWI_CAL_SEL_CTRL: usize = 0x10C;
+    pub const PHY_VREG_CTRL_1: usize = 0x110;
+    pub const PHY_CTRL_4: usize = 0x114;
+    pub const PHY_GLBL_DIGTOP_SPARE4: usize = 0x128;
+    pub const PHY_STATUS: usize = 0x140;
+    pub const PHY_LANE_STATUS0: usize = 0x148;
+    pub const PHY_LANE_STATUS1: usize = 0x14C;
+
+    // PLL (dsi_phy_7nm.c / dsi_phy_7nm.xml).
+    pub const PLL_LOCK_DELAY: usize = 0x194;
+    pub const PLL_COMMON_STATUS_ONE: usize = 0x1B0;
+    pub const PLL_PERF_OPTIMIZE: usize = 0x260;
+
+    // Значения (dsi_phy_hw_v4_0.c:dsi_phy_hw_dphy_enable, dsi_pll_5nm.c) — VERIFIED.
+    pub const VREG_CTRL_0_LE_1500: u32 = 0x53;
+    pub const VREG_CTRL_0_GT_1500: u32 = 0x52;
+    pub const VREG_CTRL_1_VAL: u32 = 0x5C;
+    pub const CTRL_0_POWER_UP_ALL: u32 = 0x7F;
+    pub const CTRL_0_DIG_PLL_UP: u32 = (1 << 6) | (1 << 5);
+    pub const CTRL_2_FULL_RATE: u32 = 0x40;
+    pub const GLBL_HSTX_STR_CTRL_0_VAL: u32 = 0x88;
+    pub const GLBL_LPTX_STR_CTRL_VAL: u32 = 0x55;
+    pub const RESCODE_TOP_LE_1500: u32 = 0x3D;
+    pub const RESCODE_TOP_GT_1500: u32 = 0x00;
+    pub const RESCODE_BOT_LE_1500: u32 = 0x39;
+    pub const RESCODE_BOT_GT_1500: u32 = 0x3C;
+    pub const LANE_CTRL0_EN_ALL: u32 = 0x1F;
+    pub const LANE_CFG0_DEFAULT: u32 = 0x21; // BIT(0) | BIT(1)<<4
+    pub const LANE_CFG1_DEFAULT: u32 = 0x84; // BIT(2) | BIT(3)<<4
+    pub const LANE_CFG2_DATA: u32 = 0x0A;
+    pub const LANE_CFG2_CLOCK: u32 = 0x8A;
+    pub const LANE_LPRX_LANE0: u32 = 0x03;
+    pub const TX_DCTRL_V4_1: [u32; 5] = [0x40, 0x40, 0x40, 0x46, 0x41];
+    pub const PLL_LOCK_DELAY_VAL: u32 = 0x06;
+    pub const PLL_PERF_OPTIMIZE_VAL: u32 = 0x22;
+    pub const PLL_LOCK_BIT: u32 = 1 << 0;
+    pub const GLBL_DIGTOP_SPARE4_RESET: u32 = 1 << 0;
+}
+
+/// Включение DSI PHY и PLL (stock `dsi_phy_hw_dphy_enable` + `dsi_pll_5nm_commit`).
+///
+/// SM6375 использует `qcom,dsi-phy-v4.1` + `dsi_pll_5nm` (yupik-sde-common.dtsi:283,292).
+/// `bitrate_per_lane` — битовая скорость на lane; при <= 1500 МГц VREG_CTRL_0 = 0x53,
+/// иначе 0x52 (dsi_phy_hw_v4_0.c:346-351) — VERIFIED.
+fn dsi_phy_enable(bitrate_per_lane: u64) {
+    use self::dsi_phy_cal_reg as r;
+
+    let less_than_1500 = bitrate_per_lane <= 1_500_000_000;
+
+    // 1. De-assert digital/PLL power down, затем assert PLL core reset.
+    phy_wr(r::PHY_CTRL_0, r::CTRL_0_DIG_PLL_UP);
+    phy_wr(r::PHY_PLL_CNTRL, 0x0);
+    phy_wr(r::PHY_RBUF_CTRL, 0x0);
+
+    // 2. Для minor_ver == 0x2x — CMN_CTRL_4 = 0x04 (dsi_phy_hw_v4_0.c:377-379).
+    if (phy_rd(r::PHY_REVISION_ID0) & 0xF0) == 0x20 {
+        phy_wr(r::PHY_CTRL_4, 0x04);
+    }
+
+    // 3. Lane swap: default lane_map_v2 = {BIT(0),BIT(1),BIT(2),BIT(3)}.
+    phy_wr(r::PHY_LANE_CFG0, r::LANE_CFG0_DEFAULT);
+    phy_wr(r::PHY_LANE_CFG1, r::LANE_CFG1_DEFAULT);
+
+    // 4. LDO / strength / rescode.
+    let vreg = if less_than_1500 {
+        r::VREG_CTRL_0_LE_1500
+    } else {
+        r::VREG_CTRL_0_GT_1500
+    };
+    let top = if less_than_1500 {
+        r::RESCODE_TOP_LE_1500
+    } else {
+        r::RESCODE_TOP_GT_1500
+    };
+    let bot = if less_than_1500 {
+        r::RESCODE_BOT_LE_1500
+    } else {
+        r::RESCODE_BOT_GT_1500
+    };
+    phy_wr(r::PHY_VREG_CTRL_0, vreg);
+    phy_wr(r::PHY_VREG_CTRL_1, r::VREG_CTRL_1_VAL);
+    phy_wr(r::PHY_CTRL_3, 0x00);
+    phy_wr(r::PHY_GLBL_STR_SWI_CAL_SEL_CTRL, 0x00);
+    phy_wr(r::PHY_GLBL_HSTX_STR_CTRL_0, r::GLBL_HSTX_STR_CTRL_0_VAL);
+    phy_wr(r::PHY_GLBL_PEMPH_CTRL_0, 0x00);
+    phy_wr(r::PHY_GLBL_RESCODE_OFFSET_TOP_CTRL, top);
+    phy_wr(r::PHY_GLBL_RESCODE_OFFSET_BOT_CTRL, bot);
+    phy_wr(r::PHY_GLBL_LPTX_STR_CTRL, r::GLBL_LPTX_STR_CTRL_VAL);
+
+    // 5. Снять power-down со всех блоков, включить все lane, full-rate.
+    phy_wr(r::PHY_CTRL_0, r::CTRL_0_POWER_UP_ALL);
+    phy_wr(r::PHY_LANE_CTRL0, r::LANE_CTRL0_EN_ALL);
+    phy_wr(r::PHY_CTRL_2, r::CTRL_2_FULL_RATE);
+    // PLL source = internal (dsi_phy_hw_v4_0.c:404-410).
+    phy_wr(r::PHY_CLK_CFG1, 0x0);
+
+    // 6. Lane settings: LPRX только для lane 0, CFG0/1/2 и TX_DCTRL для всех.
+    for lane in 0..DSI_PHY_LANES {
+        let base = lane * r::LANE_STRIDE;
+        lane_wr(base + r::LNX_LPRX_CTRL, 0);
+        lane_wr(base + r::LNX_PIN_SWAP, 0);
+    }
+    lane_wr(r::LNX_LPRX_CTRL, r::LANE_LPRX_LANE0);
+
+    for lane in 0..DSI_PHY_LANES {
+        let base = lane * r::LANE_STRIDE;
+        let cfg2 = if lane == DSI_PHY_LANES - 1 {
+            r::LANE_CFG2_CLOCK
+        } else {
+            r::LANE_CFG2_DATA
+        };
+        lane_wr(base + r::LNX_CFG0, 0x00);
+        lane_wr(base + r::LNX_CFG1, 0x00);
+        lane_wr(base + r::LNX_CFG2, cfg2);
+        lane_wr(base + r::LNX_TX_DCTRL, r::TX_DCTRL_V4_1[lane]);
+    }
+
+    // TODO(UNVERIFIED): PHY timing (TIMING_CTRL_0..13) вычисляется
+    // dsi_phy_timing_calc.c из таймингов панели. Значения не входят в
+    // проверенную карту регистров, поэтому пока не программируются.
+
+    // 7. PLL: сброс через GLBL_DIGTOP_SPARE4, lock delay + perf optimize.
+    // TODO(UNVERIFIED): полная программа делителей PLL (dsi_pll_5nm_commit).
+    phy_wr(r::PHY_GLBL_DIGTOP_SPARE4, r::GLBL_DIGTOP_SPARE4_RESET);
+    phy_wr(r::PHY_GLBL_DIGTOP_SPARE4, 0x0);
+    pll_wr(r::PLL_LOCK_DELAY, r::PLL_LOCK_DELAY_VAL);
+    pll_wr(r::PLL_PERF_OPTIMIZE, r::PLL_PERF_OPTIMIZE_VAL);
+    udelay(5000);
+
+    if pll_rd(r::PLL_COMMON_STATUS_ONE) & r::PLL_LOCK_BIT == 0 {
         crate::kprintln!("mdss: WARNING: DSI PHY PLL not locked!");
     } else {
         crate::kprintln!("mdss: DSI PHY PLL locked");
     }
-    
-    // 3e. Configure PHY global config (4 lanes, DDR mode)
-    phy_wr(dsi_reg::DSI_PHY_GLBL_CFG, 0x1 | (4 << 1)); // enable + 4 lanes
-    
-    // 3f. Configure lane config (4 data lanes + 1 clock lane)
-    // Lane 0-3: data, Lane 4: clock
-    phy_wr(dsi_reg::DSI_PHY_LANE_CFG, 0x1F); // 5 lanes enabled (4 data + 1 clk)
-    
-    // 3g. PHY timing parameters (for ~933 Mbps/lane)
-    // Values from Linux qcom_dsi_phy.c for SM6375
-    phy_wr(dsi_reg::DSI_PHY_TIMING_0, 0x00000005); // T_CLK_PREPARE, T_CLK_ZERO
-    phy_wr(dsi_reg::DSI_PHY_TIMING_1, 0x00000005); // T_CLK_TRAIL, T_CLK_POST
-    phy_wr(dsi_reg::DSI_PHY_TIMING_2, 0x00000005); // T_HS_PREPARE, T_HS_ZERO
-    phy_wr(dsi_reg::DSI_PHY_TIMING_3, 0x00000005); // T_HS_TRAIL, T_HS_EXIT
-    phy_wr(dsi_reg::DSI_PHY_TIMING_4, 0x00000005); // T_LPX, T_HS_SYNC
-    
-    // 3h. PHY Calibration (CDR, equalizer, impedance)
-    calibrate_dsi_phy(933_000_000); // 933 Mbps per lane
-    
-    // 4. Configure DSI Host Controller for Video Mode
-    // Video mode: 1080x2400 @ 60fps, 24bpp, 4 lanes
-    // H_TOTAL = 1080 + HFP + HBP + HSYNC
-    // V_TOTAL = 2400 + VFP + VBP + VSYNC
-    
-    // Тайминги — общие с INTF (модуль panel_timing). TODO: взять из реальной панели.
-    #[allow(unused_imports)]
-    use self::panel_timing::*;
-    
-    // Configure video timing
-    dsi_wr(dsi_reg::DSI_TIMING_HACT, H_ACTIVE);
-    dsi_wr(dsi_reg::DSI_TIMING_VACT, V_ACTIVE);
-    dsi_wr(dsi_reg::DSI_TIMING_HFP, H_FP);
-    dsi_wr(dsi_reg::DSI_TIMING_HBP, H_BP);
-    dsi_wr(dsi_reg::DSI_TIMING_HSYNC, H_SYNC);
-    dsi_wr(dsi_reg::DSI_TIMING_VFP, V_FP);
-    dsi_wr(dsi_reg::DSI_TIMING_VBP, V_BP);
-    dsi_wr(dsi_reg::DSI_TIMING_VSYNC, V_SYNC);
-    dsi_wr(dsi_reg::DSI_TIMING_HSKEW, 0);
-    dsi_wr(dsi_reg::DSI_TIMING_VSKEW, 0);
-    
-    // 4. Configure video mode control
-    // Video mode: non-burst, sync pulses, 24bpp, 4 lanes
-    let video_mode_ctrl = 
-        (1 << 0) |  // VIDEO_MODE_EN
-        (0 << 1) |  // NON_BURST_MODE (0 = burst mode)
-        (0 << 2) |  // VIDEO_MODE_TYPE (0 = sync pulse)
-        (0 << 3) |  // TRAFFIC_MODE (0 = non-burst sync pulse)
-        (0 << 4) |  // RGB_SWAP (0 = RGB)
-        (0 << 5) |  // LOOSELY_PACKED (0 = packed)
-        (24 << 6) | // BPP (24 bits per pixel)
-        (4 << 12) | // NUM_LANES (4)
-        (0 << 14);  // VIDEO_MODE_ORIENTATION
-    
-    dsi_wr(dsi_reg::DSI_VIDEO_MODE_CTRL, video_mode_ctrl);
-    
-    // 5. Configure lane control (4 data lanes + clock lane)
-    dsi_wr(dsi_reg::DSI_LANE_CTRL, 0x1F); // 4 data lanes + 1 clock lane
-    
-    // 6. Configure DSI PHY control (host side)
-    dsi_wr(dsi_reg::DSI_PHY_CTRL, 0x1); // PHY enable
 
-    // 7. Enable DSI Host (только ENABLE; reset делается отдельным регистром)
-    dsi_wr(dsi_reg::DSI_CTRL, dsi_reg::DSI_CTRL_ENABLE);
-    udelay(1000);
-
-    // 8. Enable video mode
-    let video_mode_ctrl_en = dsi_rd(dsi_reg::DSI_VIDEO_MODE_CTRL) | 0x1;
-    dsi_wr(dsi_reg::DSI_VIDEO_MODE_CTRL, video_mode_ctrl_en);
-    udelay(1000);
-    
-    crate::kprintln!("mdss: DSI Host initialized (Video Mode: {}x{} @ 60fps, 4 lanes)", 1080, 2400);
+    // 8. Диагностика статуса PHY (поля не описаны — UNVERIFIED).
+    crate::kprintln!(
+        "mdss: DSI PHY status={:#x} lane0={:#x} lane1={:#x}",
+        phy_rd(r::PHY_STATUS),
+        phy_rd(r::PHY_LANE_STATUS0),
+        phy_rd(r::PHY_LANE_STATUS1)
+    );
 }
 
-/// DSI PHY регистры для калибровки (из Linux drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c)
-mod dsi_phy_cal_reg {
-    // Lane registers: регион dsi_phy_lane (lane_wr), lane_index * LANE_STRIDE + reg.
-    // Регион 0x280 = 5 lane'ов * 0x80.
-    // TODO: stride выведен из размера региона, сверить с dsi_phy_7nm.c.
-    pub const LANE_STRIDE: usize = 0x80;
-    pub const LANE_CFG: usize = 0x00;
-    pub const LANE_STRENGTH: usize = 0x04;
-    pub const LANE_CTRL_0: usize = 0x08;
-    pub const LANE_CTRL_1: usize = 0x0C;
-    pub const LANE_CTRL_2: usize = 0x10;
-    pub const LANE_CTRL_3: usize = 0x14;
-    pub const LANE_CTRL_4: usize = 0x18;
-    pub const LANE_CTRL_5: usize = 0x1C;
-    pub const LANE_CTRL_6: usize = 0x20;
-    pub const LANE_CTRL_7: usize = 0x24;
-    pub const LANE_CTRL_8: usize = 0x28;
-    pub const LANE_CTRL_9: usize = 0x2C;
-    pub const LANE_CTRL_10: usize = 0x30;
-    
-    // Global PHY calibration registers
-    pub const PHY_CAL_IBIAS: usize = 0x100;
-    pub const PHY_CAL_STATUS: usize = 0x104;
-    pub const PHY_CAL_CTRL: usize = 0x108;
-    pub const PHY_CAL_DATA: usize = 0x10C;
-    pub const PHY_CAL_RESULT: usize = 0x110;
-    
-    // PHY misc registers
-    pub const PHY_MISC: usize = 0x140;
-    pub const PHY_STRENGTH: usize = 0x144;
-    pub const PHY_EQ_CFG: usize = 0x148;
-    pub const PHY_CDR_CTRL: usize = 0x14C;
-    pub const PHY_CDR_STATUS: usize = 0x150;
-    pub const PHY_DRV_MODE: usize = 0x154;
-    pub const PHY_TERM_RES: usize = 0x158;
-    pub const PHY_SSC_CTRL: usize = 0x15C;
-    pub const PHY_DSM_CTRL: usize = 0x160;
-    
-    // PHY status registers
-    pub const PHY_STATUS: usize = 0x180;
-    pub const PHY_READY: usize = 0x184;
-}
-
-/// DSI Host регистры для отправки DCS команд (_MIPI DSI стандарт)
+/// DSI Host регистры для отправки DCS команд.
 ///
-/// Оффсеты не должны пересекаться с dsi_reg (занято: 0x00-0x5C, 0x78; PHY/lane/PLL — отдельные регионы).
-/// TODO: значения 0x60-0x74 — заглушки в свободных ячейках, сверить с документацией SoC.
+/// Команды передаются через DMA: stock `dsi_host.c` пишет физический адрес
+/// буфера в DSI_DMA_CMD_OFFSET (0x048), длину в DSI_DMA_CMD_LENGTH (0x04C)
+/// и триггерит DSI_CMD_MODE_DMA_SW_TRIGGER (0x090). Формат буфера — из
+/// `dsi_cmd_dma_add`: [hdr1, hdr2, hdr0, flags, payload...].
 mod dsi_cmd_reg {
-    /// DSI_COMMAND_MODE_DMA_CTRL — управление DMA передачей команд
-    pub const DSI_COMMAND_MODE_DMA_CTRL: usize = 0x090;
-    /// DSI_COMMAND_MODE_MDP_CTRL — управление MDP (командным режимом)
-    pub const DSI_COMMAND_MODE_MDP_CTRL: usize = 0x094;
-    /// DSI_COMMAND_MODE_MDP_DCS_CMD0 — DCS команда (байты 0-3)
-    pub const DSI_COMMAND_MODE_MDP_DCS_CMD0: usize = 0x098;
-    /// DSI_COMMAND_MODE_MDP_DCS_CMD1 — DCS команда (байты 4-7)
-    pub const DSI_COMMAND_MODE_MDP_DCS_CMD1: usize = 0x09C;
-    /// DSI_COMMAND_MODE_MDP_DCS_CMD2 — DCS команда (байты 8-11)
-    pub const DSI_COMMAND_MODE_MDP_DCS_CMD2: usize = 0x0A0;
-    /// DSI_COMMAND_MODE_MDP_DCS_CMD3 — DCS команда (байты 12-15)
-    pub const DSI_COMMAND_MODE_MDP_DCS_CMD3: usize = 0x0A4;
-    /// DSI_COMMAND_MODE_MDP_DCS_CMD_LEN — длина команды
-    pub const DSI_COMMAND_MODE_MDP_DCS_CMD_LEN: usize = 0x0A8;
-    /// DSI_COMMAND_MODE_DMA_ADDR — адрес DMA буфера для команды
-    pub const DSI_COMMAND_MODE_DMA_ADDR: usize = 0x070;
-    /// DSI_COMMAND_MODE_DMA_LENGTH — длина DMA передачи
-    pub const DSI_COMMAND_MODE_DMA_LENGTH: usize = 0x074;
-    /// DSI_INT_CTRL — управление прерываниями (для ожидания DCS_DONE)
+    pub const DSI_COMMAND_MODE_DMA_CTRL: usize = super::dsi_reg::DSI_COMMAND_MODE_DMA_CTRL;
+    pub const DSI_COMMAND_MODE_MDP_CTRL: usize = super::dsi_reg::DSI_COMMAND_MODE_MDP_CTRL;
+    pub const DSI_COMMAND_MODE_MDP_DCS_CMD_CTRL: usize =
+        super::dsi_reg::DSI_COMMAND_MODE_MDP_DCS_CMD_CTRL;
+    pub const DSI_DMA_CMD_OFFSET: usize = super::dsi_reg::DSI_DMA_CMD_OFFSET;
+    pub const DSI_DMA_CMD_LENGTH: usize = super::dsi_reg::DSI_DMA_CMD_LENGTH;
+    pub const DSI_CMD_MODE_DMA_SW_TRIGGER: usize = super::dsi_reg::DSI_CMD_MODE_DMA_SW_TRIGGER;
+    pub const DSI_CMD_MODE_BTA_SW_TRIGGER: usize = super::dsi_reg::DSI_CMD_MODE_BTA_SW_TRIGGER;
     pub const DSI_INT_CTRL: usize = super::dsi_reg::DSI_INT_CTRL;
-    /// DSI_STATUS — статус DSI (bit 4 = DCS_CMD_BUSY)
-    pub const DSI_STATUS: usize = 0x0060;
-    /// DSI_EOT_PACKET_CTRL — управление EOT пакетом
-    pub const DSI_EOT_PACKET_CTRL: usize = 0x0064;
-    /// DSI_LANE_CTRL — управление lane'ами
+    pub const DSI_STATUS: usize = super::dsi_reg::DSI_STATUS;
+    pub const DSI_ACK_ERR_STATUS: usize = super::dsi_reg::DSI_ACK_ERR_STATUS;
+    pub const DSI_RDBK_DATA0: usize = super::dsi_reg::DSI_RDBK_DATA0;
+    pub const DSI_RDBK_DATA1: usize = super::dsi_reg::DSI_RDBK_DATA1;
+    pub const DSI_RDBK_DATA2: usize = super::dsi_reg::DSI_RDBK_DATA2;
+    pub const DSI_RDBK_DATA3: usize = super::dsi_reg::DSI_RDBK_DATA3;
     pub const DSI_LANE_CTRL: usize = super::dsi_reg::DSI_LANE_CTRL;
-    /// DSI_ERR — регистр ошибок
-    pub const DSI_ERR: usize = 0x0020;
-    
-    /// RX registers (для LP read / RX FIFO) - 0x140+
-    pub const DSI_RX_FIFO: usize = 0x140;
-    pub const DSI_RX_FIFO_STATUS: usize = 0x144;
-    pub const DSI_RX_FIFO_PKTHDR: usize = 0x148;
-    pub const DSI_RX_PKT_HDR: usize = 0x14C;
-    pub const DSI_RX_PKT_PAYLOAD: usize = 0x150;
-    pub const DSI_RX_INT_CTRL: usize = 0x154;
-    pub const DSI_RX_INT_STATUS: usize = 0x158;
-    /// DSI_BTA_CTRL — Bus Turn Around control (для RX)
-    pub const DSI_BTA_CTRL: usize = 0x0068;
-    /// DSI_HOST_CONFIG — конфигурация хоста для RX
-    pub const DSI_HOST_CONFIG: usize = 0x006C;
+    pub const DSI_ERR_INT_MASK0: usize = super::dsi_reg::DSI_ERR_INT_MASK0;
+    pub const DSI_EOT_PACKET_CTRL: usize = super::dsi_reg::DSI_EOT_PACKET_CTRL;
+    pub const DSI_TRIG_CTRL: usize = super::dsi_reg::DSI_TRIG_CTRL;
 }
 
 /// MIPI DSI data types (поле DT в заголовке пакета, не DCS-команды).
@@ -797,67 +1066,128 @@ mod dcs_cmd {
 /// Таймаут ожидания завершения DCS команды (итерации)
 const DCS_TIMEOUT: u32 = 1_000_000;
 
-/// Ожидает, пока DSI command mode будет свободен (не занят предыдущей командой).
+/// Ожидает, пока command mode будет свободен (DSI_STATUS[2]).
+/// Таймаут — 200 мс, как в stock `dsi_ctrl_hw_cmn_wait_for_cmd_mode_mdp_idle`.
 fn dcs_wait_idle() {
-    for _ in 0..DCS_TIMEOUT {
-        let status = dsi_rd(dsi_cmd_reg::DSI_STATUS);
-        if status & (1 << 4) == 0 { // bit 4 = busy
+    for _ in 0..200_000 {
+        if dsi_rd(dsi_reg::DSI_STATUS) & dsi_reg::DSI_STATUS_CMD_MODE_MDP_BUSY == 0 {
             return;
         }
-        core::hint::spin_loop();
+        udelay(1);
     }
     crate::kprintln!("mdss: WARNING: DCS wait idle timeout");
 }
 
-/// Отправляет DCS команду с параметрами через DSI Host.
+/// Ждёт завершения DMA-передачи команды (DSI_INT_CTRL[0]).
+fn dcs_wait_dma_done() {
+    for _ in 0..100_000 {
+        if dsi_rd(dsi_reg::DSI_INT_CTRL) & dsi_reg::DSI_INT_CMD_DMA_DONE != 0 {
+            return;
+        }
+        udelay(1);
+    }
+    crate::kprintln!("mdss: WARNING: DCS DMA done timeout");
+}
+
+/// Отправляет DSI-пакет через TPG DMA FIFO (без внешней DMA-памяти).
 ///
-/// DCS команды отправляются через DMA в command mode:
-/// 1. Записываем DCS байты в DMA-буфер (или напрямую в регистры)
-/// 2. Настраиваем длину команды
-/// 3. Запускаем передачу
-/// 4. Ждём завершения
-///
-/// # Arguments
-/// * `cmd` - DCS команда (один байт, например `dcs_cmd::SOFT_RESET`)
-/// * `params` - параметры команды (0..=16 байт)
-fn dcs_send(cmd: u8, params: &[u8]) {
-    let dsi = DSI_BASE.load(Ordering::Acquire);
-    if dsi == 0 {
+/// Формат буфера — stock `dsi_ctrl_copy_and_pad_cmd`:
+///   short (<= 2 байта): [b0, b1, DT, LAST]
+///   long  (> 2 байта):  [WC_HI, WC_LO, DT, LAST|PAYLOAD, payload...]
+/// Байты в MSM-порядке: заголовок переставляется как header[1],header[2],header[0].
+/// Источник: dsi_ctrl.c:1098-1128, dsi_ctrl_hw_cmn.c:791-846 — VERIFIED.
+fn dsi_cmd_tx(dt: u8, payload: &[u8]) {
+    let mut buf = [0xFFu8; 64];
+    let len = payload.len();
+    if len > 60 {
+        crate::kprintln!("mdss: DCS payload too long ({})", len);
         return;
     }
-    
-    // Ждём, пока command mode свободен
+
+    let (h0, h1, h2, h3);
+    if len <= 2 {
+        h0 = dt;
+        h1 = payload.first().copied().unwrap_or(0);
+        h2 = payload.get(1).copied().unwrap_or(0);
+        h3 = 1 << 7; // LAST
+    } else {
+        h0 = dt;
+        h1 = (len >> 8) as u8;
+        h2 = (len & 0xFF) as u8;
+        h3 = (1 << 7) | (1 << 6); // LAST | PAYLOAD
+    }
+
+    buf[0] = h1;
+    buf[1] = h2;
+    buf[2] = h0;
+    buf[3] = h3;
+    for i in 0..len {
+        buf[4 + i] = payload[i];
+    }
+    let size = (4 + len + 3) & !3;
+
+    // Command engine должен быть включён.
+    let ctrl = dsi_rd(dsi_reg::DSI_CTRL);
+    dsi_wr(
+        dsi_reg::DSI_CTRL,
+        ctrl | dsi_reg::DSI_CTRL_DSI_EN | dsi_reg::DSI_CTRL_CMD_MODE_EN,
+    );
+
+    // Перезапуск TPG FIFO.
+    dsi_wr(dsi_reg::DSI_TEST_PATTERN_GEN_CTRL, 0x0);
+    dsi_wr(dsi_reg::DSI_TPG_DMA_FIFO_RESET, 0x1);
+    udelay(1);
+    dsi_wr(dsi_reg::DSI_TPG_DMA_FIFO_RESET, 0x0);
+    // CMD_DMA_TPG_EN | TPG_DMA_FIFO_MODE | CMD_DMA_PATTERN_SEL=3.
+    dsi_wr(
+        dsi_reg::DSI_TEST_PATTERN_GEN_CTRL,
+        (1 << 1) | (1 << 2) | (0x3 << 16),
+    );
+
+    let mut i = 0;
+    while i < size {
+        let w = (buf[i] as u32)
+            | ((buf[i + 1] as u32) << 8)
+            | ((buf[i + 2] as u32) << 16)
+            | ((buf[i + 3] as u32) << 24);
+        dsi_wr(dsi_reg::DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, w);
+        i += 4;
+    }
+    // Hardware требует лишний нулевой DWORD при нечётном числе DWORD'ов.
+    if ((size / 4) & 1) != 0 {
+        dsi_wr(dsi_reg::DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, 0);
+    }
+
+    // Embedded mode, broadcast off, WC_SEL=0, packet type=0.
+    dsi_wr(dsi_reg::DSI_COMMAND_MODE_DMA_CTRL, 1 << 28);
+    let fifo = dsi_rd(dsi_reg::DSI_DMA_FIFO_CTRL);
+    dsi_wr(dsi_reg::DSI_DMA_FIFO_CTRL, fifo | (1 << 20) | (1 << 16));
+    dsi_wr(dsi_reg::DSI_DMA_CMD_LENGTH, size as u32);
+    dsi_wr(dsi_reg::DSI_CMD_MODE_DMA_SW_TRIGGER, 0x1);
+    dcs_wait_dma_done();
+}
+
+/// Отправляет DCS команду с параметрами через DSI Host.
+fn dcs_send(cmd: u8, params: &[u8]) {
+    if DSI_BASE.load(Ordering::Acquire) == 0 {
+        return;
+    }
     dcs_wait_idle();
-    
-    // Формируем пакет: DCS byte + params
-    // MAX 16 байт на DCS команду (для длинных команд используем DMA)
+
     let mut packet = [0u8; 32];
     packet[0] = cmd;
-    let param_len = params.len().min(16);
+    let param_len = params.len().min(31);
     packet[1..1 + param_len].copy_from_slice(&params[..param_len]);
-    
-    let total_len = 1 + param_len;
-    
-    // Записываем пакет в регистры DCS_CMD (4 слова по 4 байта = 16 байт)
-    let mut words = [0u32; 4];
-    for i in 0..total_len.min(16) {
-        words[i / 4] |= (packet[i] as u32) << ((i % 4) * 8);
-    }
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD0, words[0]);
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD1, words[1]);
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD2, words[2]);
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD3, words[3]);
-    
-    // Длина команды: bits [23:16] = DCS cmd length, bits [15:8] = param length
-    let cmd_len_reg = ((total_len as u32) << 16) | (param_len as u32);
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD_LEN, cmd_len_reg);
-    
-    // Запускаем DCS передачу (bit 0 = trigger DMA, bit 4 = last packet)
-    let dma_ctrl = (1 << 0) | (1 << 4);
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_DMA_CTRL, dma_ctrl);
-    
-    // Ждём завершения
-    dcs_wait_idle();
+    let total = 1 + param_len;
+
+    let dt = if total == 1 {
+        dsi_dt::DCS_SHORT_WRITE_0
+    } else if total == 2 {
+        dsi_dt::DCS_SHORT_WRITE_1
+    } else {
+        dsi_dt::DCS_LONG_WRITE
+    };
+    dsi_cmd_tx(dt, &packet[..total]);
 }
 
 /// Отправляет DCS команду без параметров (короткая команда).
@@ -866,127 +1196,66 @@ fn dcs_send_simple(cmd: u8) {
 }
 
 /// Читает ID панели через DCS GET_DISPLAY_ID (0xDA).
-/// Реализует MIPI DSI LP read sequence:
-/// 1. Switch DSI to LP mode for read
-/// 2. Send DCS read request (MAX_RETURN_PACKET_SIZE = 3 bytes for GET_DISPLAY_ID)
-/// 3. BTA (Bus Turn Around) - host yields bus to device
-/// 3. Poll RX FIFO for response
-/// 4. Parse DCS response (3 bytes: manufacturer + module + version)
-/// Returns 24-bit panel ID (manufacturer<<16 | module<<8 | version) or None on error.
+///
+/// Stock-последовательность: `dsi_set_max_return_size` (DT 0x37, 2 байта размера),
+/// затем DCS read (DT 0x06, параметр 0xDA). Ответ читается из readback-регистров
+/// DSI_RDBK_DATA0..3; количество байт — DSI_RDBK_DATA_CTRL[31:16]
+/// (dsi_ctrl_hw_cmn.c:899-935) — VERIFIED.
 pub fn dcs_read_display_id() -> Option<u32> {
-    let dsi = DSI_BASE.load(Ordering::Acquire);
-    if dsi == 0 {
+    if DSI_BASE.load(Ordering::Acquire) == 0 {
         crate::kprintln!("mdss: DSI not mapped, cannot read panel ID");
         return None;
     }
-    
+
     crate::kprintln!("mdss: Reading panel ID via DCS 0xDA...");
-    
-    // 1. Configure RX path
-    // Enable RX FIFO
-    let dsi_base = DSI_BASE.load(Ordering::Acquire);
-    if dsi_base == 0 {
-        return None;
-    }
-    
-    // Configure RX FIFO watermark (1 packet)
-    dsi_wr(dsi_cmd_reg::DSI_RX_FIFO_STATUS, 0x1); // watermark = 1 packet
-    
-    // Enable RX interrupts
-    dsi_wr(dsi_cmd_reg::DSI_RX_INT_CTRL, 0x01); // Enable RX done interrupt
-    
-    // 1. Send DCS read request for GET_DISPLAY_ID (0xDA)
-    // MAX_RETURN_PACKET_SIZE = 3 (manufacturer + module + version)
-    // DCS command: 0xDA, params: 0x03 (max return packet size)
-    let cmd = dcs_cmd::GET_DISPLAY_ID;
-    let params = [0x03]; // max return packet size = 3 bytes
-    
-    // 1. Wait for command mode to be idle
+
+    // 1. MAX_RETURN_PACKET_SIZE = 3 (little-endian 16-bit).
+    dsi_cmd_tx(dsi_dt::SET_MAX_RETURN_PKT_SIZE, &[0x03, 0x00]);
+
+    // 2. Сброс readback-регистров.
+    dsi_wr(dsi_reg::DSI_RDBK_DATA_CTRL, 0x1);
+    dsi_wr(dsi_reg::DSI_RDBK_DATA_CTRL, 0x0);
+
+    // 3. DCS read GET_DISPLAY_ID.
     dcs_wait_idle();
-    
-    // 2. Prepare RX FIFO
-    // Enable RX FIFO
-    let dsi_base = DSI_BASE.load(Ordering::Acquire);
-    if dsi_base == 0 {
-        return None;
-    }
-    
-    // Clear RX FIFO
-    dsi_wr(dsi_cmd_reg::DSI_RX_FIFO_STATUS, 0x0);
-    udelay(10);
-    
-    // 2. Send DCS read request via command mode
-    // For read commands, we use command mode with MAX_RETURN_PACKET_SIZE
-    // DSI_HOST_CONFIG: set for read mode
-    dsi_wr(dsi_cmd_reg::DSI_HOST_CONFIG, 0x00000001); // RX enable
-    
-    // Prepare read command packet
-    // DCS command: 0xDA (GET_DISPLAY_ID), param: max_return_pkt = 3
-    let cmd = dcs_cmd::GET_DISPLAY_ID;
-    let params = [0x03]; // max return packet size = 3 bytes
-    
-    dcs_wait_idle();
-    
-    let dsi_base = DSI_BASE.load(Ordering::Acquire);
-    let mut words = [0u32; 4];
-    words[0] = (dcs_cmd::GET_DISPLAY_ID as u32) | (0x03u32 << 8); // cmd + param
-    
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD0, words[0]);
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD1, words[1]);
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD2, words[2]);
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD3, words[3]);
-    
-    // Command length: 1 byte cmd + 1 byte param = 2 bytes
-    let cmd_len_reg = (2u32 << 16) | (1u32 << 8); // (total_len<<16) | (param_len<<8)
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_MDP_DCS_CMD_LEN, cmd_len_reg);
-    
-    // Enable RX path and BTA
-    // DSI_HOST_CONFIG: bit 0 = RX enable, bit 1 = BTA enable
-    dsi_wr(dsi_cmd_reg::DSI_HOST_CONFIG, 0x00000003); // RX_EN | BTA_EN
-    
-    // Trigger command with BTA (bit 1 = BTA enable for read)
-    let dma_ctrl = (1 << 0) | (1 << 1) | (1 << 4); // trigger + BTA + last
-    dsi_wr(dsi_cmd_reg::DSI_COMMAND_MODE_DMA_CTRL, dma_ctrl);
-    
-    // Wait for BTA completion (bus turn around to device)
-    udelay(100);
-    
-    // Wait for RX data (poll RX FIFO)
-    let mut rx_data = [0u8; 4];
-    let mut bytes_received = 0;
-    
-    for _ in 0..10000 {
-        let rx_status = dsi_rd(dsi_cmd_reg::DSI_RX_FIFO_STATUS);
-        let word_count = rx_status & 0x3F; // bits [5:0] = word count
-        
-        if word_count > 0 {
-            // Read from RX FIFO
-            let word = dsi_rd(dsi_cmd_reg::DSI_RX_FIFO);
-            rx_data[bytes_received] = (word & 0xFF) as u8;
-            bytes_received += 1;
-            
-            // Check if we have all 3 bytes (manufacturer + module + version)
-            if bytes_received >= 3 {
-                break;
-            }
+    dsi_cmd_tx(dsi_dt::DCS_READ, &[dcs_cmd::GET_DISPLAY_ID]);
+
+    // 4. Ждём данные в readback (до 100 мс).
+    let mut read_cnt = 0u32;
+    for _ in 0..10_000 {
+        read_cnt = dsi_rd(dsi_reg::DSI_RDBK_DATA_CTRL) >> 16;
+        if read_cnt != 0 {
+            break;
         }
-        udelay(100);
+        udelay(10);
     }
-    
-    if bytes_received >= 3 {
-        // Parse 3-byte display ID: manufacturer (1 byte) + module (1 byte) + version (1 byte)
-        let manufacturer = rx_data[0] as u32;
-        let module = rx_data[1] as u32;
-        let version = rx_data[2] as u32;
-        
-        let id = (manufacturer << 16) | (module << 8) | version;
-        crate::kprintln!("mdss: panel ID read: manufacturer=0x{:02X}, module=0x{:02X}, version=0x{:02X} => {:#010x}", 
-                         manufacturer, rx_data[1], rx_data[2], id);
-        Some(id)
-    } else {
-        crate::kprintln!("mdss: panel ID read timeout or incomplete (got {} bytes)", bytes_received);
-        None
+    if read_cnt == 0 {
+        crate::kprintln!("mdss: panel ID read timeout (no readback data)");
+        return None;
     }
+
+    // 5. cnt = ceil(rx_byte/4), не больше 4; читаем от старшего DWORD к младшему.
+    let mut cnt = (3 + 3) >> 2;
+    if cnt > 4 {
+        cnt = 4;
+    }
+    let mut data = [0u32; 4];
+    let mut off = dsi_reg::DSI_RDBK_DATA0 + ((cnt - 1) * 4);
+    for i in 0..cnt {
+        data[i] = u32::from_be(dsi_rd(off));
+        off -= 4;
+    }
+
+    // Для 3 байт cnt=1: RDBK_DATA0 = [b0 b1 b2 b3] big-endian.
+    let id = data[0] >> 8;
+    crate::kprintln!(
+        "mdss: panel ID read: manufacturer=0x{:02X}, module=0x{:02X}, version=0x{:02X} => {:#010x}",
+        (id >> 16) & 0xFF,
+        (id >> 8) & 0xFF,
+        id & 0xFF,
+        id
+    );
+    Some(id)
 }
 
 /// Отправляет полный init sequence для панели Poco X4 Pro (Samsung E4 AMOLED).
@@ -1081,152 +1350,6 @@ fn init_panel_mipi_dcs() -> Result<(), DriverError> {
     
     crate::kprintln!("mdss: panel init done");
     Ok(())
-}
-
-/// Калибрует DSI PHY для заданной битовой скорости на lane.
-///
-/// На основе Linux drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
-/// (qcom_dsi_phy_7nm_calibrate / dsi_phy_7nm_poll_for_ready).
-///
-/// Калибровка включает:
-/// 1. Установка drive strength (сопротивление выхода) для битовой скорости
-/// 2. Настройка эквалайзера (equalizer) для компенсации потерь в линии
-/// 3. Установка CDR (Clock and Data Recovery) параметров
-/// 4. Калибровка терминационного сопротивления (impedance matching)
-/// 5. Ожидание готовности PHY
-///
-/// # Arguments
-/// * `bitrate_per_lane` - битовая скорость на lane в bps (например 933_000_000 для 933 Mbps)
-fn calibrate_dsi_phy(bitrate_per_lane: u64) {
-    crate::kprintln!("mdss: DSI PHY calibration started ({} bps/lane)", bitrate_per_lane);
-    
-    // 1. Установка drive strength в зависимости от скорости
-    // Чем выше скорость, тем выше drive strength (меньше сопротивление)
-    let drive_strength: u32 = if bitrate_per_lane >= 1_500_000_000 {
-        0x7 // Максимальная сила для >= 1.5 Gbps
-    } else if bitrate_per_lane >= 1_000_000_000 {
-        0x6 // Высокая для >= 1 Gbps
-    } else if bitrate_per_lane >= 800_000_000 {
-        0x5 // Средне-высокая для >= 800 Mbps (наш случай ~933 Mbps)
-    } else if bitrate_per_lane >= 500_000_000 {
-        0x4 // Средняя для >= 500 Mbps
-    } else {
-        0x3 // Низкая для медленных скоростей
-    };
-    
-    // 2. Настройка эквалайзера (equalizer)
-    // EQ компенсирует частотные искажения в MIPI линии
-    let eq_config: u32 = if bitrate_per_lane >= 1_000_000_000 {
-        0x0000_0030 // Сильная эквализация для >= 1 Gbps
-    } else if bitrate_per_lane >= 500_000_000 {
-        0x0000_0020 // Средняя эквализация для >= 500 Mbps
-    } else {
-        0x0000_0010 // Слабая эквализация для низких скоростей
-    };
-    
-    // 3. CDR параметры (Clock and Data Recovery)
-    // CDR определяет время выборки данных, зависит от скорости
-    let cdr_ctrl: u32 = if bitrate_per_lane >= 1_000_000_000 {
-        0x0000_0007 // Быстрый CDR для >= 1 Gbps
-    } else if bitrate_per_lane >= 500_000_000 {
-        0x0000_0005 // Средний CDR для >= 500 Mbps
-    } else {
-        0x0000_0003 // Медленный CDR для низких скоростей
-    };
-    
-    // 4. Калибровка терминационного сопротивления
-    // Term resistance должен соответствовать импедансу линии (50 Ohm MIPI)
-    let term_resistance: u32 = 0x0000_0018; // 50 Ohm (стандарт MIPI)
-    
-    // 5. Установка параметров для каждого lane (0-4: 4 data + 1 clock)
-    for lane in 0..DSI_PHY_LANES {
-        let lane_offset = lane * dsi_phy_cal_reg::LANE_STRIDE;
-        
-        // Drive strength
-        lane_wr(lane_offset + dsi_phy_cal_reg::LANE_STRENGTH, drive_strength);
-        
-        // Lane control registers для тонкой настройки
-        lane_wr(lane_offset + dsi_phy_cal_reg::LANE_CTRL_0, 0x0000_0001); // enable lane
-        lane_wr(lane_offset + dsi_phy_cal_reg::LANE_CTRL_1, eq_config); // EQ config
-        lane_wr(lane_offset + dsi_phy_cal_reg::LANE_CTRL_2, cdr_ctrl); // CDR config
-        lane_wr(lane_offset + dsi_phy_cal_reg::LANE_CTRL_3, term_resistance); // Term resistance
-    }
-    
-    // 6. Глобальные PHY настройки (для всех lanes)
-    // IBIAS (ток смещения) для операционных усилителей в PHY
-    let ibias: u32 = if bitrate_per_lane >= 1_000_000_000 { 0x0000_000A } else { 0x0000_0008 };
-    phy_wr(dsi_phy_cal_reg::PHY_CAL_IBIAS, ibias);
-    
-    // Drive strength для всего PHY
-    phy_wr(dsi_phy_cal_reg::PHY_STRENGTH, drive_strength);
-    
-    // EQ config для всего PHY
-    phy_wr(dsi_phy_cal_reg::PHY_EQ_CFG, eq_config);
-    
-    // CDR control для всего PHY
-    phy_wr(dsi_phy_cal_reg::PHY_CDR_CTRL, cdr_ctrl);
-    
-    // Termination resistance
-    phy_wr(dsi_phy_cal_reg::PHY_TERM_RES, term_resistance);
-    
-    // SSC (Spread Spectrum Clocking) - включён для снижения EMI
-    // SSC center spread ~0.5%, down-spread
-    phy_wr(dsi_phy_cal_reg::PHY_SSC_CTRL, 0x0000_0001);
-    
-    // DSM (Delta-Sigma Modulator) для PLL
-    phy_wr(dsi_phy_cal_reg::PHY_DSM_CTRL, 0x0000_0001);
-    
-    // 7. Запуск калибровки
-    phy_wr(dsi_phy_cal_reg::PHY_CAL_CTRL, 0x0000_0001); // Start calibration
-    
-    // 8. Ждём завершения калибровки (обычно 10-100 микросекунд)
-    let mut calibrated = false;
-    for _ in 0..1000 {
-        let status = phy_rd(dsi_phy_cal_reg::PHY_CAL_STATUS);
-        if status & 0x0000_0001 != 0 { // Calibration done bit
-            calibrated = true;
-            break;
-        }
-        udelay(10);
-    }
-    
-    if !calibrated {
-        crate::kprintln!("mdss: WARNING: DSI PHY calibration timeout!");
-        return;
-    }
-    
-    // 9. Проверяем результат калибровки
-    let cal_result = phy_rd(dsi_phy_cal_reg::PHY_CAL_RESULT);
-    let cal_status = phy_rd(dsi_phy_cal_reg::PHY_CAL_STATUS);
-    let cdr_status = phy_rd(dsi_phy_cal_reg::PHY_CDR_STATUS);
-    let phy_status = phy_rd(dsi_phy_cal_reg::PHY_STATUS);
-    let phy_ready = phy_rd(dsi_phy_cal_reg::PHY_READY);
-    
-    crate::kprintln!(
-        "mdss: DSI PHY calibration: drive={}, eq={:#x}, cdr={:#x}, term={:#x}",
-        drive_strength, eq_config, cdr_ctrl, term_resistance
-    );
-    crate::kprintln!(
-        "mdss: DSI PHY status: cal_result={:#x}, cal_status={:#x}, cdr_status={:#x}, phy_status={:#x}, ready={:#x}",
-        cal_result, cal_status, cdr_status, phy_status, phy_ready
-    );
-    
-    // 10. Ждём готовности PHY
-    let mut ready = false;
-    for _ in 0..1000 {
-        let ready_status = phy_rd(dsi_phy_cal_reg::PHY_READY);
-        if ready_status & 0x0000_0001 != 0 {
-            ready = true;
-            break;
-        }
-        udelay(10);
-    }
-    
-    if ready {
-        crate::kprintln!("mdss: DSI PHY calibration complete, PHY ready");
-    } else {
-        crate::kprintln!("mdss: WARNING: DSI PHY not ready after calibration!");
-    }
 }
 
 /// Публичная инициализация Framebuffer

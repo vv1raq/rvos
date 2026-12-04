@@ -24,6 +24,9 @@ impl Console {
 
 impl Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        // Also write to ramoops for persistent logging
+        crate::ramoops::write_bytes(s.as_bytes());
+
         for b in s.bytes() {
             let nl = b == b'\n';
             // PL011 (QEMU virt)
@@ -103,6 +106,9 @@ macro_rules! kprintln {
 
 /// Write directly to UART without taking console lock. For emergency/debug use only.
 pub fn emergency_write(bytes: &[u8]) {
+    // Also write to ramoops for persistent logging
+    crate::ramoops::write_bytes(bytes);
+
     // Адрес берём из инициализированной консоли: на телефоне 0x0900_0000 не замаплен.
     let pl011 = EMERG_PL011.load(Ordering::Acquire);
     let geni = EMERG_GENI.load(Ordering::Acquire);

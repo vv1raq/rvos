@@ -15,6 +15,7 @@ mod fwcfg;
 mod gic;
 mod initramfs;
 mod ipc;
+mod ramoops;
 mod irq;
 mod mem;
 mod mmu;
@@ -96,6 +97,10 @@ fn pmm_selftest() {
 
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb: usize) -> ! {
+    // Initialize ramoops immediately (before MMU, identity mapped)
+    ramoops::init();
+    ramoops::write_bytes(b"rvos: kernel_main start\n");
+
     smp::init_boot_cpu();
     let info = fdt::parse(dtb);
 
@@ -174,6 +179,9 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         mmio[np] = (g.redist, if g.redist_size != 0 { g.redist_size } else { 0x20000 });
         np += 1;
     }
+    // Ramoops persistent RAM console (0xd0000000, 2 MiB) — Device-nGnRnE
+    mmio[np] = (crate::ramoops::RAMOOPS_BASE, crate::ramoops::RAMOOPS_SIZE);
+    np += 1;
     for i in 0..info.virtio_mmio_n {
         let (base, size, _irq) = info.virtio_mmio[i];
         let sz = if size != 0 { size } else { 0x200 };

@@ -21,6 +21,17 @@ use crate::drivers::pmic_sm6375::{panel_power_on, panel_power_off, panel_read_id
 const MDSS_BASE_DEFAULT: usize = 0x0AE0_0000;
 const MDSS_SIZE: usize = 0x0008_4000;
 
+/// cont_splash region (ABL-initialized framebuffer) — VERIFIED from DTB:
+/// reserved-memory node `cont_splash_region` at 0x8520_0000, size 0x00C0_0000 (12 MiB).
+/// ABL initializes Samsung E4 AMOLED panel (1080x2400, XRGB8888, stride=4320)
+/// and configures DPU to scan this region.
+pub const CONT_SPLASH_BASE: usize = 0x8520_0000;
+pub const CONT_SPLASH_SIZE: usize = 0x00C0_0000;
+pub const SPLASH_FB_WIDTH: u32 = 1080;
+pub const SPLASH_FB_HEIGHT: u32 = 2400;
+pub const SPLASH_FB_STRIDE: u32 = 4320; // 1080 * 4 (XRGB8888)
+pub const SPLASH_FB_BPP: u32 = 4;
+
 /// DSI: отдельные окна внутри страницы 0x0AE94000:
 ///   dsi_ctrl      0x0AE94000 (0x400)  — DSI_BASE + 0x000
 ///   dsi_phy       0x0AE94400 (0x200)  — DSI_BASE + DSI_PHY_OFFSET
@@ -395,6 +406,23 @@ static DSI_BASE: AtomicUsize = AtomicUsize::new(0);
 static FB_READY: AtomicBool = AtomicBool::new(false);
 static FB_BASE: AtomicUsize = AtomicUsize::new(0);
 static FB_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// Text console state for splash framebuffer (2x scaled font8x16 = 16x32 per char)
+/// Screen: 1080x2400 -> grid 67x75 chars (with 2x scaling)
+static SPLASH_CURSOR_X: AtomicU32 = AtomicU32::new(0);
+static SPLASH_CURSOR_Y: AtomicU32 = AtomicU32::new(0);
+const SPLASH_CHAR_W: u32 = 16; // 8 * 2
+const SPLASH_CHAR_H: u32 = 32; // 16 * 2
+const SPLASH_COLS: u32 = SPLASH_FB_WIDTH / SPLASH_CHAR_W; // 67
+const SPLASH_ROWS: u32 = SPLASH_FB_HEIGHT / SPLASH_CHAR_H; // 75
+const SPLASH_TAB_SIZE: u32 = 4;
+
+/// Dark background color for splash (XRGB8888): 0xFF000814
+const SPLASH_BG_COLOR: u32 = 0xFF000814;
+/// Startup indicator bar color: bright cyan
+const SPLASH_BAR_COLOR: u32 = 0xFF00FFFF;
+/// Text color: white
+const SPLASH_FG_COLOR: u32 = 0xFFFFFFFF;
 
 #[inline]
 fn mdss_rd(off: usize) -> u32 {
@@ -1467,10 +1495,205 @@ pub fn fb_test_pattern() {
     crate::kprintln!("fb: test pattern drawn");
 }
 
+/// Initialize splash framebuffer using ABL's cont_splash region.
+/// This MUST be called early in kernel_main (before MMU is fully set up)
+/// to allow early boot logging to the screen.
+/// 
+/// ABL has already:
+/// - Initialized Samsung E4 AMOLED panel (1080x2400, XRGB8888)
+/// - Configured DPU to scan cont_splash_region at 0x8520_0000
+/// - Set up DSI Host, PHY, PLL, and panel power rails
+/// 
+/// This function:
+/// 1. Maps the cont_splash region (identity mapping for early access)
+/// 2. After MMU init, maps it as Device memory
+/// 3. Sets FB_BASE/FB_SIZE/FB_READY
+/// 4. Clears screen with dark background and draws startup indicator bar
+/// 5. Resets text cursor to (0,0)
+pub fn init_splash_fb() -> Result<(), DriverError> {
+    if FB_READY.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    
+    crate::kprintln!("fb: initializing splash framebuffer from ABL cont_splash...");
+    
+    // 1. Identity map the cont_splash region for early access (before MMU)
+    crate::mmu::map_device_identity(CONT_SPLASH_BASE, CONT_SPLASH_BASE + CONT_SPLASH_SIZE);
+    
+    // 2. Set framebuffer parameters
+    let fb_base = CONT_SPLASH_BASE;
+    let fb_size = (SPLASH_FB_STRIDE * SPLASH_FB_HEIGHT) as usize; // 4320 * 2400 = 10,368,000 bytes
+    
+    FB_BASE.store(fb_base, Ordering::Release);
+    FB_SIZE.store(fb_size, Ordering::Release);
+    
+    // 3. Clear screen with dark background
+    unsafe {
+        core::ptr::write_bytes(fb_base as *mut u8, SPLASH_BG_COLOR as u8, fb_size);
+    }
+    
+    // 4. Draw startup indicator bar at top (2 char rows = 64 pixels high)
+    let bar_height = 2 * SPLASH_CHAR_H; // 64 pixels
+    let bar_pixels = (SPLASH_FB_STRIDE * bar_height) as usize / 4; // in u32s
+    let bar_start = fb_base as *mut u32;
+    unsafe {
+        for i in 0..bar_pixels {
+            bar_start.add(i).write_volatile(SPLASH_BAR_COLOR);
+        }
+    }
+    
+    // 5. Reset text cursor (starts below the indicator bar)
+    SPLASH_CURSOR_X.store(0, Ordering::SeqCst);
+    SPLASH_CURSOR_Y.store(2, Ordering::SeqCst); // Start at row 2 (after bar)
+    
+    FB_READY.store(true, Ordering::Release);
+    crate::kprintln!("fb: splash framebuffer ready at {:#x} ({}x{} @ {}bpp, stride={})", 
+                     fb_base, SPLASH_FB_WIDTH, SPLASH_FB_HEIGHT, 32, SPLASH_FB_STRIDE);
+    
+    Ok(())
+}
+
+/// Map splash framebuffer as Device memory after MMU initialization.
+/// Must be called after mmu::enable_kernel_mmu().
+pub fn map_splash_fb_device() {
+    let fb_base = CONT_SPLASH_BASE;
+    let fb_size = (SPLASH_FB_STRIDE * SPLASH_FB_HEIGHT) as usize;
+    crate::mmu::map_device_identity(fb_base, fb_base + fb_size);
+    crate::kprintln!("fb: splash framebuffer mapped as Device memory");
+}
+
+/// Draw a single character (2x scaled) at the current cursor position.
+/// Uses font8x16 scaled 2x -> 16x32 pixels.
+fn splash_draw_char(ch: u8) {
+    if !FB_READY.load(Ordering::Acquire) { return; }
+    if ch < crate::font8x16::FONT_FIRST || ch > crate::font8x16::FONT_LAST { return; }
+    
+    let fb_base = FB_BASE.load(Ordering::Acquire);
+    if fb_base == 0 { return; }
+    
+    let cx = SPLASH_CURSOR_X.load(Ordering::SeqCst);
+    let cy = SPLASH_CURSOR_Y.load(Ordering::SeqCst);
+    
+    // Check if we need to scroll
+    if cy >= SPLASH_ROWS {
+        splash_scroll_up(1);
+        let cy = SPLASH_CURSOR_Y.load(Ordering::SeqCst);
+        if cx >= SPLASH_COLS {
+            SPLASH_CURSOR_X.store(0, Ordering::SeqCst);
+        }
+    }
+    
+    let char_idx = (ch - crate::font8x16::FONT_FIRST) as usize;
+    let glyph = crate::font8x16::FONT[char_idx];
+    
+    let px = cx * SPLASH_CHAR_W;
+    let py = cy * SPLASH_CHAR_H;
+    
+    // Draw 2x scaled: each source pixel becomes 2x2 destination pixels
+    for src_y in 0..crate::font8x16::FONT_H {
+        let row = glyph[src_y];
+        for src_x in 0..crate::font8x16::FONT_W {
+            let bit = (row >> (7 - src_x)) & 1;
+            if bit == 1 {
+                // Draw 2x2 block - cast to u32 for arithmetic
+                let dst_x = px + (src_x as u32) * 2;
+                let dst_y = py + (src_y as u32) * 2;
+                
+                // Top-left
+                fb_put_pixel(dst_x, dst_y, SPLASH_FG_COLOR);
+                // Top-right
+                fb_put_pixel(dst_x + 1, dst_y, SPLASH_FG_COLOR);
+                // Bottom-left
+                fb_put_pixel(dst_x, dst_y + 1, SPLASH_FG_COLOR);
+                // Bottom-right
+                fb_put_pixel(dst_x + 1, dst_y + 1, SPLASH_FG_COLOR);
+            }
+        }
+    }
+    
+    // Advance cursor
+    SPLASH_CURSOR_X.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Scroll screen up by n lines (character rows)
+fn splash_scroll_up(lines: u32) {
+    if !FB_READY.load(Ordering::Acquire) { return; }
+    let fb_base = FB_BASE.load(Ordering::Acquire);
+    if fb_base == 0 { return; }
+    
+    let lines = lines.min(SPLASH_ROWS);
+    if lines == 0 { return; }
+    
+    let pixel_lines = lines * SPLASH_CHAR_H;
+    let stride_bytes = SPLASH_FB_STRIDE * 4;
+    let src_offset = (pixel_lines * stride_bytes) as usize;
+    let dst_offset = 0usize;
+    let copy_bytes = ((SPLASH_FB_HEIGHT - pixel_lines) * stride_bytes) as usize;
+    
+    unsafe {
+        core::ptr::copy(
+            (fb_base + src_offset) as *const u8,
+            (fb_base + dst_offset) as *mut u8,
+            copy_bytes
+        );
+    }
+    
+    // Clear the bottom lines
+    let clear_offset = ((SPLASH_FB_HEIGHT - pixel_lines) * stride_bytes) as usize;
+    let clear_start = fb_base + clear_offset;
+    let clear_bytes = (pixel_lines * stride_bytes) as usize;
+    unsafe {
+        core::ptr::write_bytes(clear_start as *mut u8, SPLASH_BG_COLOR as u8, clear_bytes);
+    }
+    
+    // Update cursor Y
+    let cy = SPLASH_CURSOR_Y.load(Ordering::SeqCst);
+    if cy >= lines {
+        SPLASH_CURSOR_Y.store(cy - lines, Ordering::SeqCst);
+    } else {
+        SPLASH_CURSOR_Y.store(0, Ordering::SeqCst);
+    }
+}
+
 /// Публичный API для console.rs
 pub fn fb_write_byte(b: u8) {
-    // TODO: реализовать вывод символа в фреймбуфер (нужен шрифт)
-    // Пока заглушка
+    if !FB_READY.load(Ordering::Acquire) { return; }
+    
+    match b {
+        b'\n' => {
+            // Newline: move to next line, column 0
+            SPLASH_CURSOR_X.store(0, Ordering::SeqCst);
+            let cy = SPLASH_CURSOR_Y.fetch_add(1, Ordering::SeqCst) + 1;
+            SPLASH_CURSOR_Y.store(cy, Ordering::SeqCst);
+        }
+        b'\r' => {
+            // Carriage return: column 0
+            SPLASH_CURSOR_X.store(0, Ordering::SeqCst);
+        }
+        b'\t' => {
+            // Tab: advance to next tab stop
+            let cx = SPLASH_CURSOR_X.load(Ordering::SeqCst);
+            let new_cx = ((cx / SPLASH_TAB_SIZE) + 1) * SPLASH_TAB_SIZE;
+            SPLASH_CURSOR_X.store(new_cx.min(SPLASH_COLS), Ordering::SeqCst);
+        }
+        b'\x08' => {
+            // Backspace: move cursor back one position
+            let cx = SPLASH_CURSOR_X.load(Ordering::SeqCst);
+            if cx > 0 {
+                SPLASH_CURSOR_X.store(cx - 1, Ordering::SeqCst);
+                // Erase the character
+                splash_draw_char(b' ');
+                SPLASH_CURSOR_X.store(cx - 1, Ordering::SeqCst);
+            }
+        }
+        0x20..=0x7E => {
+            // Printable ASCII: draw character
+            splash_draw_char(b);
+        }
+        _ => {
+            // Ignore other control characters
+        }
+    }
 }
 
 /// Завершение работы фреймбуфера и отключение питания панели

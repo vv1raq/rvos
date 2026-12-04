@@ -46,6 +46,8 @@ impl Write for Console {
             }
             // Framebuffer (QEMU ramfb) зеркалит вывод; без него — no-op.
             crate::fb::write_byte(b);
+            // Splash framebuffer (ABL cont_splash) на SM6375
+            crate::drivers::mdss_fb::fb_write_byte(b);
         }
         Ok(())
     }
@@ -108,6 +110,10 @@ macro_rules! kprintln {
 pub fn emergency_write(bytes: &[u8]) {
     // Also write to ramoops for persistent logging
     crate::ramoops::write_bytes(bytes);
+    // Also write to splash framebuffer
+    for &b in bytes {
+        crate::drivers::mdss_fb::fb_write_byte(b);
+    }
 
     // Адрес берём из инициализированной консоли: на телефоне 0x0900_0000 не замаплен.
     let pl011 = EMERG_PL011.load(Ordering::Acquire);

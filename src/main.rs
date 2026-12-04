@@ -101,6 +101,14 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     ramoops::init();
     ramoops::write_bytes(b"rvos: kernel_main start\n");
 
+    // Initialize splash framebuffer from ABL's cont_splash (before MMU)
+    // This allows early boot messages to appear on screen
+    if let Err(e) = crate::drivers::mdss_fb::init_splash_fb() {
+        ramoops::write_bytes(b"rvos: splash fb init failed\n");
+    } else {
+        ramoops::write_bytes(b"rvos: splash fb ready\n");
+    }
+
     smp::init_boot_cpu();
     let info = fdt::parse(dtb);
 
@@ -243,6 +251,8 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         mmu::enable_kernel_mmu(&info.ram[..info.ram_n], &info.no_map[..info.no_map_n], &mmio[..np])
     };
     kprintln!("MMU  on, TTBR0={:#x}", root);
+    // Map splash framebuffer as Device memory now that MMU is active
+    crate::drivers::mdss_fb::map_splash_fb_device();
     pmm_selftest();
 
     // Инициализация cleanup-коллбэков для объектов (shm, ports, endpoints).

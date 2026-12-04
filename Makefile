@@ -52,7 +52,9 @@ run-dtb: build initramfs
 # boot.img v4 для `fastboot boot boot.img` на Poco X4 Pro (SM6375/Blair).
 # DDR base = 0x80000000, kernel LOAD_BASE = 0x80080000 (text_offset=0x80000).
 # DTB берётся из vendor_boot_patched.img (там консольный GENI UART status="ok").
+# LOAD_BASE передаётся в build.rs через cargo:rustc-link-arg=--defsym=__load_base
 bootimg: build initramfs
+> LOAD_BASE=0x80080000 cargo build --release
 > mkbootimg --header_version 4 --kernel $(BIN) --ramdisk $(INITRD) --base 0x80000000 --pagesize 4096 --kernel_offset 0x80000 --tags_offset 0x01E00000 --os_version 14.0.0 --os_patch_level 2026-11 -o boot.img
 
 # boot.img для QEMU virt (тестирование)

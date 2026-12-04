@@ -1552,16 +1552,109 @@ pub fn init_splash_fb() -> Result<(), DriverError> {
     crate::kprintln!("fb: splash framebuffer ready at {:#x} ({}x{} @ {}bpp, stride={})", 
                      fb_base, SPLASH_FB_WIDTH, SPLASH_FB_HEIGHT, 32, SPLASH_FB_STRIDE);
     
+    // Push initial frame to panel GRAM
+    splash_flush();
+    
     Ok(())
 }
 
 /// Map splash framebuffer as Device memory after MMU initialization.
 /// Must be called after mmu::enable_kernel_mmu().
+/// Also maps MDSS and DSI register ranges so splash_flush() works after MMU enable.
 pub fn map_splash_fb_device() {
+    // cont_splash framebuffer
     let fb_base = CONT_SPLASH_BASE;
     let fb_size = (SPLASH_FB_STRIDE * SPLASH_FB_HEIGHT) as usize;
     crate::mmu::map_device_identity(fb_base, fb_base + fb_size);
-    crate::kprintln!("fb: splash framebuffer mapped as Device memory");
+    
+    // MDSS/DPU registers (for splash_flush)
+    crate::mmu::map_device_identity(MDSS_BASE_DEFAULT, MDSS_BASE_DEFAULT + MDSS_SIZE);
+    
+    // DSI registers (for Command Mode trigger)
+    crate::mmu::map_device_identity(DSI_BASE_DEFAULT, DSI_BASE_DEFAULT + DSI_SIZE);
+    
+    crate::kprintln!("fb: splash framebuffer + MDSS/DSI registers mapped as Device memory");
+}
+
+/// Force push current framebuffer to panel GRAM (Command Mode flush).
+/// Does NOT reset DPU/PHY/PLL - just triggers a frame transfer using
+/// the ABL-configured DPU pipeline (SSPP_DMA0 -> LM_0 -> INTF_1 -> DSI0).
+pub fn splash_flush() {
+    if !FB_READY.load(Ordering::Acquire) { return; }
+    
+    // MDSS base is already mapped
+    let mdss_base = MDSS_BASE_DEFAULT;
+    let dsi_base = DSI_BASE_DEFAULT;
+    
+    // CTL_0 flush: INTF_FLUSH first, then CTL_FLUSH
+    // INTF_FLUSH: bit 30 = INTF_1 (DSI0)
+    unsafe {
+        // INTF_FLUSH (CTL_0 + 0x110)
+        core::ptr::write_volatile(
+            (mdss_base + DPU_OFFSET + dpu_blk::CTL_0 + dpu_ctl::INTF_FLUSH) as *mut u32,
+            dpu_ctl::FLUSH_INTF_1
+        );
+        
+        // CTL_FLUSH (CTL_0 + 0x018)
+        // FLUSH_SSPP_DMA0 | FLUSH_LM0 | FLUSH_CTL | FLUSH_INTF_1
+        // Also include FLUSH_SSPP_VIG0 in case ABL used VIG0
+        core::ptr::write_volatile(
+            (mdss_base + DPU_OFFSET + dpu_blk::CTL_0 + dpu_ctl::FLUSH) as *mut u32,
+            dpu_ctl::FLUSH_SSPP_DMA0 | dpu_ctl::FLUSH_LM0 | dpu_ctl::FLUSH_CTL | dpu_ctl::FLUSH_INTF_1 | dpu_ctl::FLUSH_SSPP_VIG0
+        );
+    }
+    
+    // Trigger Command Mode transfer via DSI
+    // DSI_CMD_MODE_MDP_SW_TRIGGER = 0x094 (from dsi_ctrl_reg.h)
+    unsafe {
+        core::ptr::write_volatile(
+            (dsi_base + dsi_reg::DSI_CMD_MODE_MDP_SW_TRIGGER) as *mut u32,
+            1
+        );
+    }
+}
+
+/// Call after each newline to update the panel
+pub fn fb_write_byte(b: u8) {
+    if !FB_READY.load(Ordering::Acquire) { return; }
+    
+    match b {
+        b'\n' => {
+            // Newline: move to next line, column 0
+            SPLASH_CURSOR_X.store(0, Ordering::SeqCst);
+            let cy = SPLASH_CURSOR_Y.fetch_add(1, Ordering::SeqCst) + 1;
+            SPLASH_CURSOR_Y.store(cy, Ordering::SeqCst);
+            // Flush to panel on newline
+            splash_flush();
+        }
+        b'\r' => {
+            // Carriage return: column 0
+            SPLASH_CURSOR_X.store(0, Ordering::SeqCst);
+        }
+        b'\t' => {
+            // Tab: advance to next tab stop
+            let cx = SPLASH_CURSOR_X.load(Ordering::SeqCst);
+            let new_cx = ((cx / SPLASH_TAB_SIZE) + 1) * SPLASH_TAB_SIZE;
+            SPLASH_CURSOR_X.store(new_cx.min(SPLASH_COLS), Ordering::SeqCst);
+        }
+        b'\x08' => {
+            // Backspace: move cursor back one position
+            let cx = SPLASH_CURSOR_X.load(Ordering::SeqCst);
+            if cx > 0 {
+                SPLASH_CURSOR_X.store(cx - 1, Ordering::SeqCst);
+                // Erase the character
+                splash_draw_char(b' ');
+                SPLASH_CURSOR_X.store(cx - 1, Ordering::SeqCst);
+            }
+        }
+        0x20..=0x7E => {
+            // Printable ASCII: draw character
+            splash_draw_char(b);
+        }
+        _ => {
+            // Ignore other control characters
+        }
+    }
 }
 
 /// Draw a single character (2x scaled) at the current cursor position.
@@ -1665,47 +1758,6 @@ fn splash_scroll_up(lines: u32) {
         SPLASH_CURSOR_Y.store(cy - lines, Ordering::SeqCst);
     } else {
         SPLASH_CURSOR_Y.store(0, Ordering::SeqCst);
-    }
-}
-
-/// Публичный API для console.rs
-pub fn fb_write_byte(b: u8) {
-    if !FB_READY.load(Ordering::Acquire) { return; }
-    
-    match b {
-        b'\n' => {
-            // Newline: move to next line, column 0
-            SPLASH_CURSOR_X.store(0, Ordering::SeqCst);
-            let cy = SPLASH_CURSOR_Y.fetch_add(1, Ordering::SeqCst) + 1;
-            SPLASH_CURSOR_Y.store(cy, Ordering::SeqCst);
-        }
-        b'\r' => {
-            // Carriage return: column 0
-            SPLASH_CURSOR_X.store(0, Ordering::SeqCst);
-        }
-        b'\t' => {
-            // Tab: advance to next tab stop
-            let cx = SPLASH_CURSOR_X.load(Ordering::SeqCst);
-            let new_cx = ((cx / SPLASH_TAB_SIZE) + 1) * SPLASH_TAB_SIZE;
-            SPLASH_CURSOR_X.store(new_cx.min(SPLASH_COLS), Ordering::SeqCst);
-        }
-        b'\x08' => {
-            // Backspace: move cursor back one position
-            let cx = SPLASH_CURSOR_X.load(Ordering::SeqCst);
-            if cx > 0 {
-                SPLASH_CURSOR_X.store(cx - 1, Ordering::SeqCst);
-                // Erase the character
-                splash_draw_char(b' ');
-                SPLASH_CURSOR_X.store(cx - 1, Ordering::SeqCst);
-            }
-        }
-        0x20..=0x7E => {
-            // Printable ASCII: draw character
-            splash_draw_char(b);
-        }
-        _ => {
-            // Ignore other control characters
-        }
     }
 }
 

@@ -40,10 +40,54 @@ use core::panic::PanicInfo;
 
 global_asm!(include_str!("boot.S"));
 
-fn halt() -> ! {
-    loop {
-        unsafe { asm!("wfe", options(nomem, nostack)) };
+/// PSCI SYSTEM_RESET (0x84000009) — graceful reboot via firmware.
+/// Uses SMCCC v1.1 convention: w0 = 0x8400_0009, SMC #0.
+pub fn psci_reset() -> ! {
+    unsafe {
+        core::arch::asm!(
+            "mov w0, #0x0009",
+            "movk w0, #0x8400, lsl #16",
+            "smc #0",
+            options(noreturn, nomem, nostack, preserves_flags)
+        );
     }
+}
+
+/// Busy-wait delay in milliseconds using system counter (CNTPCT_EL0 / CNTFRQ_EL0).
+/// Falls back to a cycle-based loop if CNTFRQ_EL0 is 0 (e.g., early boot).
+fn spin_delay_ms(ms: u64) {
+    let freq: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+    }
+    if freq == 0 {
+        // Fallback: rough estimate assuming ~2 GHz CPU
+        for _ in 0..ms * 2_000_000 {
+            core::hint::spin_loop();
+        }
+        return;
+    }
+    let start: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, cntpct_el0", out(reg) start, options(nomem, nostack, preserves_flags));
+    }
+    let target = start + (freq * ms / 1000);
+    loop {
+        let now: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, cntpct_el0", out(reg) now, options(nomem, nostack, preserves_flags));
+        }
+        if now >= target { break; }
+        core::hint::spin_loop();
+    }
+}
+
+/// Diagnostic halt: wait 4 seconds, then PSCI SYSTEM_RESET.
+/// Distinguishes panic/exception/DTB errors (reboot after 4s) from bus hangs (stuck on logo).
+fn diag_halt() -> ! {
+    kprintln!("DIAG: halting for 4s then PSCI reboot...");
+    spin_delay_ms(4000);
+    psci_reset();
 }
 
 fn current_el() -> u64 {
@@ -63,7 +107,7 @@ fn must<T>(v: Option<T>, what: &str) -> T {
         Some(x) => x,
         None => {
             kprintln!("setup failed: {}", what);
-            halt()
+            diag_halt()
         }
     }
 }
@@ -97,17 +141,16 @@ fn pmm_selftest() {
 
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb: usize) -> ! {
-    // Initialize ramoops immediately (before MMU, identity mapped)
     ramoops::init();
     ramoops::write_bytes(b"rvos: kernel_main start\n");
 
     // Initialize splash framebuffer from ABL's cont_splash (before MMU)
-    // This allows early boot messages to appear on screen
-    if let Err(e) = crate::drivers::mdss_fb::init_splash_fb() {
-        ramoops::write_bytes(b"rvos: splash fb init failed\n");
-    } else {
-        ramoops::write_bytes(b"rvos: splash fb ready\n");
-    }
+    // COMMENTED OUT for binary search debugging
+    // if let Err(e) = crate::drivers::mdss_fb::init_splash_fb() {
+    //     ramoops::write_bytes(b"rvos: splash fb init failed\n");
+    // } else {
+    //     ramoops::write_bytes(b"rvos: splash fb ready\n");
+    // }
 
     smp::init_boot_cpu();
     let info = fdt::parse(dtb);
@@ -161,7 +204,7 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     let Some(info) = info else {
         console::emergency_write(b"[boot] DTB PARSE FAILED\n");
         kprintln!("DTB invalid, x0={:#x}", dtb);
-        halt()
+        diag_halt()
     };
     kprintln!("DTB  @ {:#x} ({} bytes)", info.dtb, info.dtb_size);
     for &(b, s) in &info.ram[..info.ram_n] {
@@ -236,7 +279,7 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         .or(ram.first());
     let Some(&(rb, rs)) = main_range else {
         kprintln!("no RAM ranges in DTB");
-        halt()
+        diag_halt()
     };
     pmm::init(core::cmp::max(ke, rb as usize), (rb + rs) as usize, &res[..rn]);
     kprintln!(
@@ -251,8 +294,11 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
         mmu::enable_kernel_mmu(&info.ram[..info.ram_n], &info.no_map[..info.no_map_n], &mmio[..np])
     };
     kprintln!("MMU  on, TTBR0={:#x}", root);
+    // CHECKPOINT: If we reach here, fdt::parse, pmm::init, mmu::enable_kernel_mmu all succeeded.
+    // Reboot via PSCI to confirm this point is reached.
+    psci_reset();
     // Map splash framebuffer as Device memory now that MMU is active
-    crate::drivers::mdss_fb::map_splash_fb_device();
+    // crate::drivers::mdss_fb::map_splash_fb_device();
     pmm_selftest();
 
     // Инициализация cleanup-коллбэков для объектов (shm, ports, endpoints).
@@ -297,7 +343,7 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     // ---- GICv3 (via platform driver) ----
     let Some(g) = info.gic else {
         kprintln!("GIC  GICv3 node not found in DTB");
-        halt()
+        diag_halt()
     };
     // GIC уже инициализирован через platform driver (gic_v3_drv)
     // Здесь только включаем нужные IRQ
@@ -321,7 +367,7 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     kprintln!("TIMER cntfrq={} Hz, INTID={}", f, tid);
     if f == 0 {
         kprintln!("TIMER CNTFRQ_EL0 == 0 (firmware did not set it)");
-        halt()
+        diag_halt()
     }
     // Планировщик и период таймера должны быть готовы до CPU_ON: вторичные
     // ядра сразу заводят свои idle-потоки и локальные таймеры.
@@ -360,7 +406,7 @@ pub extern "C" fn exception_handler(idx: u64, esr: u64, elr: u64, far: u64, lr: 
     console::emergency_write(b"\n[EXC]\n");
     if !console::console_free() {
         console::emergency_write(b"[EXC] console locked, halting\n");
-        halt();
+        diag_halt();
     }
     kprintln!("EXCEPTION vec={} ESR={:#x} ELR={:#x} FAR={:#x} LR={:#x} SPSR={:#x} pid={} tid={} SP_EL0={:#x} SP_EL1={:#x} FP={:#x}", idx, esr, elr, far, lr, spsr, pid, tid, sp_el0, sp_el1, fp);
     // frame pointer walk
@@ -416,7 +462,7 @@ pub extern "C" fn exception_handler(idx: u64, esr: u64, elr: u64, far: u64, lr: 
     for i in 1..=6 {
         if let Some((r,a)) = proc::root_of(i) { kprintln!("  pid{} root={:#x} asid={} alive={:?}", i, r, a, proc::exit_status(i)); } else { kprintln!("  pid{} none", i); }
     }
-    halt()
+    diag_halt()
 }
 
 #[panic_handler]
@@ -426,5 +472,5 @@ fn panic(info: &PanicInfo) -> ! {
     if console::console_free() {
         kprintln!("PANIC: {}", info);
     }
-    halt()
+    diag_halt()
 }

@@ -1517,19 +1517,21 @@ pub fn init_splash_fb() -> Result<(), DriverError> {
     
     crate::kprintln!("fb: initializing splash framebuffer from ABL cont_splash...");
     
-    // 1. Identity map the cont_splash region for early access (before MMU)
-    crate::mmu::map_device_identity(CONT_SPLASH_BASE, CONT_SPLASH_BASE + CONT_SPLASH_SIZE);
-    
-    // 2. Set framebuffer parameters
+    // 1. Set framebuffer parameters (MMU not initialized yet - physical addressing works)
     let fb_base = CONT_SPLASH_BASE;
     let fb_size = (SPLASH_FB_STRIDE * SPLASH_FB_HEIGHT) as usize; // 4320 * 2400 = 10,368,000 bytes
     
     FB_BASE.store(fb_base, Ordering::Release);
     FB_SIZE.store(fb_size, Ordering::Release);
     
-    // 3. Clear screen with dark background
+    // 2. Clear screen with dark background using 32-bit writes (not byte-wise!)
+    // SPLASH_BG_COLOR = 0xFF000814, write_bytes would replicate byte 0x14 -> 0x14141414
+    let fb_u32 = fb_base as *mut u32;
+    let fb_u32_len = fb_size / 4;
     unsafe {
-        core::ptr::write_bytes(fb_base as *mut u8, SPLASH_BG_COLOR as u8, fb_size);
+        for i in 0..fb_u32_len {
+            fb_u32.add(i).write_volatile(SPLASH_BG_COLOR);
+        }
     }
     
     // 4. Draw startup indicator bar at top (2 char rows = 64 pixels high)
@@ -1612,7 +1614,15 @@ fn splash_draw_char(ch: u8) {
     }
     
     // Advance cursor
-    SPLASH_CURSOR_X.fetch_add(1, Ordering::SeqCst);
+    let new_cx = SPLASH_CURSOR_X.fetch_add(1, Ordering::SeqCst) + 1;
+    SPLASH_CURSOR_X.store(new_cx, Ordering::SeqCst);
+    
+    // Line wrap: if cursor past right edge, move to next line
+    if new_cx >= SPLASH_COLS {
+        SPLASH_CURSOR_X.store(0, Ordering::SeqCst);
+        let cy = SPLASH_CURSOR_Y.fetch_add(1, Ordering::SeqCst) + 1;
+        SPLASH_CURSOR_Y.store(cy, Ordering::SeqCst);
+    }
 }
 
 /// Scroll screen up by n lines (character rows)
@@ -1625,7 +1635,7 @@ fn splash_scroll_up(lines: u32) {
     if lines == 0 { return; }
     
     let pixel_lines = lines * SPLASH_CHAR_H;
-    let stride_bytes = SPLASH_FB_STRIDE * 4;
+    let stride_bytes = SPLASH_FB_STRIDE; // already in bytes (4320 = 1080 * 4)
     let src_offset = (pixel_lines * stride_bytes) as usize;
     let dst_offset = 0usize;
     let copy_bytes = ((SPLASH_FB_HEIGHT - pixel_lines) * stride_bytes) as usize;
@@ -1638,12 +1648,15 @@ fn splash_scroll_up(lines: u32) {
         );
     }
     
-    // Clear the bottom lines
+    // Clear the bottom lines using 32-bit writes
     let clear_offset = ((SPLASH_FB_HEIGHT - pixel_lines) * stride_bytes) as usize;
     let clear_start = fb_base + clear_offset;
-    let clear_bytes = (pixel_lines * stride_bytes) as usize;
+    let clear_u32 = clear_start as *mut u32;
+    let clear_u32_len = (pixel_lines * stride_bytes / 4) as usize;
     unsafe {
-        core::ptr::write_bytes(clear_start as *mut u8, SPLASH_BG_COLOR as u8, clear_bytes);
+        for i in 0..clear_u32_len {
+            clear_u32.add(i).write_volatile(SPLASH_BG_COLOR);
+        }
     }
     
     // Update cursor Y

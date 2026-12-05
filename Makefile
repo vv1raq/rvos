@@ -14,7 +14,8 @@ INITRD  := initramfs.cpio
 EXT2    := ext2.img
 
 MACH    := virt,gic-version=3
-QEMU    := qemu-system-aarch64 -cpu max -m 512M -smp 8 -serial stdio -initrd $(INITRD) -kernel $(BIN) -drive if=none,file=$(EXT2),format=raw,cache=writethrough,id=hd0 -device virtio-blk-device,drive=hd0
+GUI     := -device ramfb -device virtio-keyboard-device
+QEMU    := qemu-system-aarch64 -cpu max -m 512M -smp 8 -serial stdio -initrd $(INITRD) -kernel $(BIN) -drive if=none,file=$(EXT2),format=raw,cache=writethrough,id=hd0 -device virtio-blk-device,drive=hd0 $(GUI)
 
 # Пустой ext2-том для virtio-blk (нужен e2fsprogs). Том не пересоздаётся, пока
 # файл существует: данные, записанные ядром, сохраняются между запусками.
@@ -35,10 +36,8 @@ initramfs:
 run: build initramfs
 > $(QEMU) -machine $(MACH)
 
-# Графическая консоль: окно QEMU с ramfb и virtio-клавиатурой
-# (ввод — в окне, serial остаётся как fallback). Нужен дисплей/WSLg.
-run-gui: build initramfs
-> $(QEMU) -device ramfb -device virtio-keyboard-device -machine $(MACH)
+# Графическая консоль (теперь включена по умолчанию в run)
+run-gui: run
 
 # Старт в EL2: проверяет путь EL2 -> EL1
 run-el2: build initramfs
@@ -47,7 +46,7 @@ run-el2: build initramfs
 # Репетиция телефонного пути: fake DTB в форме SM6375 (geni-console, WDT,
 # GCC/SPMI/UFS с runtime-мэппингом MMIO, no-map резерв). См. tools/gen_fake_dtb.py.
 run-dtb: build initramfs
-> qemu-system-aarch64 -machine virt,gic-version=3 -cpu max -m 512M -smp 4 -serial stdio -initrd $(INITRD) -kernel $(BIN) -dtb fake_sm6375.dtb
+> $(QEMU) -machine $(MACH) -dtb fake_sm6375.dtb
 
 # boot.img v4 для `fastboot boot boot.img` на Poco X4 Pro (SM6375/Blair).
 # DDR base = 0x80000000, kernel LOAD_BASE = 0x80080000 (text_offset=0x80000).

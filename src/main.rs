@@ -42,16 +42,7 @@ global_asm!(include_str!("boot.S"));
 
 /// PSCI SYSTEM_RESET (0x84000009) — graceful reboot via firmware.
 /// Uses SMCCC v1.1 convention: w0 = 0x8400_0009, SMC #0.
-pub fn psci_reset() -> ! {
-    unsafe {
-        core::arch::asm!(
-            "mov w0, #0x0009",
-            "movk w0, #0x8400, lsl #16",
-            "smc #0",
-            options(noreturn, nomem, nostack, preserves_flags)
-        );
-    }
-}
+
 
 /// Busy-wait delay in milliseconds using system counter (CNTPCT_EL0 / CNTFRQ_EL0).
 /// Falls back to a cycle-based loop if CNTFRQ_EL0 is 0 (e.g., early boot).
@@ -85,10 +76,12 @@ fn spin_delay_ms(ms: u64) {
 /// Diagnostic halt: wait 4 seconds, then PSCI SYSTEM_RESET.
 /// Distinguishes panic/exception/DTB errors (reboot after 4s) from bus hangs (stuck on logo).
 fn diag_halt() -> ! {
-    kprintln!("DIAG: halting for 4s then PSCI reboot...");
-    spin_delay_ms(4000);
-    psci_reset();
+    kprintln!("DIAG: halting...");
+    loop {
+        unsafe { core::arch::asm!("wfe", options(nomem, nostack, preserves_flags)) };
+    }
 }
+
 
 fn current_el() -> u64 {
     let v: u64;
@@ -141,8 +134,8 @@ fn pmm_selftest() {
 
 #[no_mangle]
 pub extern "C" fn kernel_main(dtb: usize) -> ! {
-    ramoops::init();
-    ramoops::write_bytes(b"rvos: kernel_main start\n");
+    //ramoops::init();
+    //ramoops::write_bytes(b"rvos: kernel_main start\n");
 
     // Initialize splash framebuffer from ABL's cont_splash (before MMU)
     // COMMENTED OUT for binary search debugging
@@ -156,7 +149,7 @@ pub extern "C" fn kernel_main(dtb: usize) -> ! {
     let info = fdt::parse(dtb);
     // CHECKPOINT: If we reach here, ramoops::init() and fdt::parse(dtb) succeeded on real SM6375 DTB.
     // Reboot via PSCI to confirm this point is reached before PMM/MMU init.
-    psci_reset();
+    //psci_reset();
 
     // TEMPORARILY DISABLED: Отключаем APSS watchdog — доступ к регистрам APSS WDT
     // из EL1 на SM6375 блокируется гипервизором (Gunyah/QHEE), вызывает Bus Hang.
